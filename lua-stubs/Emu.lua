@@ -23,6 +23,13 @@ function EmuInstance:close() end
 ---@return string? error
 function EmuInstance:alloc(size) end
 
+---@param symbol string ELF import symbol name.
+---@param returnValue Ptr|integer Value returned in x0 by the generated guest stub.
+--- Register before loading an ELF image. Each instance supports one import binding.
+---@return boolean? success
+---@return string? error
+function EmuInstance:stubImport(symbol, returnValue) end
+
 ---@param address Ptr
 ---@param size integer
 ---@param permissions? integer Unicorn memory permission bits (1=read, 2=write, 4=execute).

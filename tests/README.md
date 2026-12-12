@@ -31,5 +31,7 @@ close succeeds, and execution leaves `x0` equal to 42. Also run `Splyra.reset()`
 with a live instance and verify a subsequent operation reports a closed
 instance without crashing. Stage 1 maps its ARM64 instruction sequence
 directly. Stage 2 supports ELF64 AArch64 `ET_DYN` `PT_LOAD` segments and
-`R_AARCH64_RELATIVE` relocations; dependencies and symbol relocations remain
-unsupported.
+`R_AARCH64_RELATIVE` relocations. Stage 3 adds `stubImport` fixed return values
+and `R_AARCH64_ABS64` / `R_AARCH64_GLOB_DAT` import relocation support; automatic
+`DT_NEEDED` loading, PLT `JUMP_SLOT` resolution, and multiple import bindings
+per instance remain unsupported.

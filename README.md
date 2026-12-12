@@ -3,8 +3,10 @@
 Independent ARM64 emulation plugin for Splyra. Stage 1 provides a Unicorn-backed
 ARM64 instance, mapped virtual heap and stack, register and memory access,
 bounded execution, and reset cleanup. Stage 2 adds ELF64 AArch64 `ET_DYN`
-segment loading and `R_AARCH64_RELATIVE` relocations. Imported shared-library
-dependencies and symbol relocations are not yet supported.
+segment loading and `R_AARCH64_RELATIVE` relocations. Stage 3 adds explicit
+fixed-return import stubs and `R_AARCH64_ABS64` / `R_AARCH64_GLOB_DAT`
+relocations. Automatic dependency loading and Lua callbacks from guest imports
+remain unsupported.
 
 ## Build
 
@@ -54,11 +56,23 @@ Register indices are zero-based (`x0` = 0 through `x30` = 30); 64-bit address va
 Splyra `Ptr` values. `uc:map(address, size, permissions)` maps guest code/data;
 permissions use Unicorn bits 1 (read), 2 (write), and 4 (execute).
 
+`uc:stubImport(symbol, returnValue)` registers a fixed return value (placed in
+guest `x0`) for an imported symbol. One instance currently supports one import
+binding; register it before calling `loadElf`. The loader emits a small AArch64
+`movz`/`movk`/`ret` thunk and resolves
+the ELF's `ABS64` and `GLOB_DAT` RELA entries to that thunk. `ABS64`/`GLOB_DAT`
+function pointers can call the thunk directly. `uc:run` requires an explicit stop
+address for deterministic function execution, or a timeout/instruction budget.
+The stub area is reserved separately from the ELF image. Ordinary `JUMP_SLOT` PLT imports are explicitly rejected
+until a compatible PLT resolver is implemented. Any unbound
+import fails the load with its symbol name. `DT_NEEDED` shared-library loading,
+callbacks into Lua, and non-RELA PLT relocations are not supported.
+
 `uc:loadElf(bytes)` loads an in-memory ELF64 little-endian AArch64 `ET_DYN`
-image, maps its `PT_LOAD` segments into guest memory, applies
-`R_AARCH64_RELATIVE` RELA entries, and returns its guest entry address. The
-loader rejects malformed bounds and `DT_NEEDED` dependencies. On Host Sandbox,
-`uc:loadElfFile(path)` reads an app-accessible file and uses the same loader.
+image, maps its `PT_LOAD` segments into guest memory, applies `R_AARCH64_RELATIVE`
+and supported import RELA entries, and returns its guest entry address. On Host
+Sandbox, `uc:loadElfFile(path)` reads an app-accessible file and uses the same
+loader.
 
 ## License
 
