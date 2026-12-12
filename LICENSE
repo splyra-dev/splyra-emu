@@ -1,0 +1,7 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+This project links Unicorn Engine, which is licensed under the GNU General Public
+License version 2. See vendor/unicorn/COPYING for the complete upstream license.
+
+The Splyra Plugin ABI header in include/splyra_plugin.h is separately licensed
+under the MIT License, as indicated in that file.

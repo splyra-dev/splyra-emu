@@ -1,0 +1,6 @@
+Splyra Emu includes and links Unicorn Engine 2.1.4.
+Upstream: https://github.com/unicorn-engine/unicorn
+License: GNU General Public License version 2. See vendor/unicorn/COPYING.
+
+The Splyra Plugin ABI header is derived from the Splyra project and is licensed
+under the MIT License.
