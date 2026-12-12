@@ -29,8 +29,20 @@ set_target_properties(splyra_emu PROPERTIES OUTPUT_NAME splyra_emu)
 
 include(CTest)
 if(BUILD_TESTING)
+    find_program(SPLYRA_EMU_CLANG clang REQUIRED)
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so"
+        COMMAND "${SPLYRA_EMU_CLANG}" --target=aarch64-linux-android24 -fPIC -shared -nostdlib
+                -Wl,-e,_start -Wl,-soname,libemu_fixture.so
+                -o "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/emu_fixture.S"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/emu_fixture.S"
+        VERBATIM)
+    add_custom_target(emu_fixture DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so")
     add_executable(emu_engine_test tests/emu_engine_test.cpp)
     target_include_directories(emu_engine_test PRIVATE "${UNICORN_SOURCE_DIR}/include")
     target_link_libraries(emu_engine_test PRIVATE unicorn)
+    target_compile_definitions(emu_engine_test PRIVATE SPLYRA_EMU_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so")
+    add_dependencies(emu_engine_test emu_fixture)
     add_test(NAME emu_engine_smoke COMMAND emu_engine_test)
 endif()

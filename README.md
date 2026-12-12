@@ -1,9 +1,10 @@
 # Splyra Emu
 
-Independent ARM64 emulation plugin for Splyra. This repository is being built in
-stages; the current MVP provides a Unicorn-backed ARM64 instance, mapped virtual
-heap and stack, register and memory access, bounded execution, and reset cleanup.
-ELF loading and import stubs are planned for later stages.
+Independent ARM64 emulation plugin for Splyra. Stage 1 provides a Unicorn-backed
+ARM64 instance, mapped virtual heap and stack, register and memory access,
+bounded execution, and reset cleanup. Stage 2 adds ELF64 AArch64 `ET_DYN`
+segment loading and `R_AARCH64_RELATIVE` relocations. Imported shared-library
+dependencies and symbol relocations are not yet supported.
 
 ## Build
 
@@ -44,11 +45,20 @@ uc:map(Native.ptr("0x40000000"), 0x1000, 7)
 uc:close()
 ```
 
-`uc:run(start, timeoutMs, maxInsn)` executes mapped ARM64 instructions. It
-returns `true` on success or `nil, error` on Unicorn execution errors. Register
-indices are zero-based (`x0` = 0 through `x30` = 30); 64-bit address values use
+`uc:run(start, stop, timeoutMs, maxInsn)` executes mapped ARM64 instructions
+through the instruction immediately before the optional non-zero `stop` address,
+or until it times out or reaches the instruction limit. Omit optional arguments
+or pass `nil` to use defaults. It returns `true` on success or `nil, error` on
+Unicorn execution errors.
+Register indices are zero-based (`x0` = 0 through `x30` = 30); 64-bit address values use
 Splyra `Ptr` values. `uc:map(address, size, permissions)` maps guest code/data;
 permissions use Unicorn bits 1 (read), 2 (write), and 4 (execute).
+
+`uc:loadElf(bytes)` loads an in-memory ELF64 little-endian AArch64 `ET_DYN`
+image, maps its `PT_LOAD` segments into guest memory, applies
+`R_AARCH64_RELATIVE` RELA entries, and returns its guest entry address. The
+loader rejects malformed bounds and `DT_NEEDED` dependencies. On Host Sandbox,
+`uc:loadElfFile(path)` reads an app-accessible file and uses the same loader.
 
 ## License
 

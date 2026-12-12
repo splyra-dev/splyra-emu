@@ -53,10 +53,21 @@ function EmuInstance:reg(register) end
 function EmuInstance:setReg(register, value) end
 
 ---@param start Ptr
+---@param stop? Ptr Stop address (execution ends after the preceding instruction).
 ---@param timeoutMs? integer Defaults to 5000.
 ---@param maxInsn? integer Defaults to 5000000.
 ---@return boolean? success
 ---@return string? error
-function EmuInstance:run(start, timeoutMs, maxInsn) end
+function EmuInstance:run(start, stop, timeoutMs, maxInsn) end
+
+---@param bytes string|ByteArray|ByteBuffer ELF64 AArch64 ET_DYN image bytes.
+---@return Ptr? entry Guest address of the ELF entry point.
+---@return string? error
+function EmuInstance:loadElf(bytes) end
+
+---@param path string Host-side ELF file path (Host Sandbox only).
+---@return Ptr? entry Guest address of the ELF entry point.
+---@return string? error
+function EmuInstance:loadElfFile(path) end
 
 return Emu
