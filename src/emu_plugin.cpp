@@ -2,7 +2,10 @@
 #include <unicorn/unicorn.h>
 #include <unicorn/arm64.h>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
@@ -21,42 +24,82 @@ constexpr uint64_t kDefaultStack = 1024 * 1024;
 constexpr uint64_t kAddressSpaceStride = 0x10000000;
 constexpr uint64_t kImageArenaSize = 0x08000000;
 constexpr uint64_t kStubArenaSize = 0x00100000;
+constexpr uint64_t kStubSize = 32;
+constexpr uint64_t kPageSize = 0x1000;
 uint64_t g_next_address_space = 0x10000000;
 const SplyraPluginMeta kMeta{1, "splyra-emu", "Emu", "0.1.0", "ARM64 Unicorn execution plugin"};
 std::mutex g_mutex;
-std::unordered_map<lua_State *, const SplyraHostApi *> g_hosts;
+struct HostState {
+    const SplyraHostApi *api;
+    bool reset_registered{};
+};
+std::unordered_map<lua_State *, HostState> g_hosts;
+
+struct Instance;
+struct ImportStub {
+    Instance *instance{};
+    uint64_t address{};
+    int ref{SPLYRA_LUA_NOREF};
+    uc_hook hook{};
+    bool used{};
+};
 
 struct Instance {
     uc_engine *engine{};
-    uc_hook stop_hook{};
     lua_State *owner{};
+    const SplyraHostApi *host{};
     uint64_t heap_size{};
     uint64_t stack_size{};
     uint64_t heap_base{};
     uint64_t stack_base{};
-    uint64_t image_base{};
-    uint64_t next_image_base{};
     uint64_t image_arena_base{};
     uint64_t image_arena_used{};
-    uint64_t image_entry{};
-    uint64_t image_size{};
-    uint64_t image_stub_used{};
     uint64_t stub_base{};
     uint64_t stub_used{};
-    std::unordered_map<std::string, uint64_t> import_returns;
-    std::unordered_set<std::string> used_imports;
+    uint64_t sentinel{};
+    std::unordered_map<std::string, ImportStub> imports;
+    std::unordered_map<std::string, uint64_t> fixed_returns;
+    std::unordered_map<std::string, uint64_t> symbols;
     uint64_t heap_used{};
+    int dispatch_index{};
+    std::string callback_error;
+    bool running{};
+    bool close_requested{};
     bool closed{};
 };
+thread_local Instance *g_callback_instance = nullptr;
 std::vector<Instance *> g_instances;
+using InstanceSlot = Instance *;
+void reset_instances_for_state(void *user);
+void ensure_reset_callback(lua_State *L, const SplyraHostApi *host);
 
-void close_instance(Instance *instance) {
+// Requires g_mutex and the owning Lua VM lock.
+void close_instance_locked(Instance *instance) {
     if (!instance || instance->closed) return;
+    if (instance->running) {
+        instance->close_requested = true;
+        uc_emu_stop(instance->engine);
+        return;
+    }
     instance->closed = true;
     if (instance->engine) {
+        for (const auto &binding : instance->imports)
+            if (binding.second.hook) uc_hook_del(instance->engine, binding.second.hook);
         uc_close(instance->engine);
         instance->engine = nullptr;
     }
+    for (const auto &binding : instance->imports) {
+        const int ref = binding.second.ref;
+        if (ref != SPLYRA_LUA_NOREF)
+            instance->host->luaL_unref(instance->owner, SPLYRA_LUA_REGISTRYINDEX, ref);
+    }
+    if (instance->owner) {
+        instance->host->lua_pushnil(instance->owner);
+        instance->host->lua_rawseti(instance->owner, SPLYRA_LUA_REGISTRYINDEX, reinterpret_cast<intptr_t>(instance));
+    }
+    instance->imports.clear();
+    instance->fixed_returns.clear();
+    instance->symbols.clear();
     auto it = std::find(g_instances.begin(), g_instances.end(), instance);
     if (it != g_instances.end()) g_instances.erase(it);
 }
@@ -64,11 +107,13 @@ void close_instance(Instance *instance) {
 const SplyraHostApi *host_for(lua_State *L) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = g_hosts.find(L);
-    return it == g_hosts.end() ? nullptr : it->second;
+    return it == g_hosts.end() ? nullptr : it->second.api;
 }
 
-const SplyraHostApi *host_for_instance(lua_State *L) {
-    return host_for(L);
+int fail(lua_State *L, const SplyraHostApi *host, const char *message) {
+    host->lua_pushnil(L);
+    host->lua_pushstring(L, message);
+    return 2;
 }
 
 int l_is_available(lua_State *L) {
@@ -79,50 +124,293 @@ int l_is_available(lua_State *L) {
 }
 
 Instance *check_instance(lua_State *L) {
-    const auto *host = host_for_instance(L);
+    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
+    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     if (!host) return nullptr;
-    auto *instance = static_cast<Instance *>(host->luaL_checkudata(L, 1, kMetatable));
-    if (!instance || instance->closed) {
+    auto *slot = static_cast<InstanceSlot *>(host->luaL_checkudata(L, 1, kMetatable));
+    auto *instance = slot ? *slot : nullptr;
+    if (!instance || (instance->owner != L && g_callback_instance != instance) || instance->closed || instance->close_requested) {
         host->luaL_error(L, "Emu instance is closed");
         return nullptr;
     }
     return instance;
 }
 
-bool read_address(lua_State *L, int index, uint64_t *address) {
+bool read_value(lua_State *L, int index, uint64_t *address, bool signed_number = false) {
+    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     const auto *host = host_for(L);
     if (!host) return false;
-    uintptr_t value = 0;
-    if (host->try_read_ptr(L, index, &value)) {
-        *address = value;
-        return true;
-    }
     if (host->lua_type(L, index) == SPLYRA_LUA_TNUMBER) {
         const auto number = host->lua_tonumber(L, index);
-        if (number >= 0 && number <= 9007199254740991.0) {
-            *address = static_cast<uint64_t>(number);
-            return true;
-        }
+        constexpr double limit = 9007199254740991.0;
+        if (!(number >= (signed_number ? -limit : 0) && number <= limit) || std::trunc(number) != number)
+            return false;
+        *address = static_cast<uint64_t>(static_cast<int64_t>(number));
+        return true;
+    }
+    uintptr_t value = 0;
+    if (!host->try_read_ptr(L, index, &value)) return false;
+    *address = value;
+    return true;
+}
+
+bool read_address(lua_State *L, int index, uint64_t *address) {
+    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
+    return read_value(L, index, address);
+}
+
+bool guest_read(const Instance &instance, uint64_t address, void *output, size_t length,
+                uint64_t image_base, uint64_t image_span) {
+    if (address < image_base || address - image_base > image_span || length > image_span - (address - image_base))
+        return false;
+    return uc_mem_read(instance.engine, address, output, length) == UC_ERR_OK;
+}
+
+bool read_guest_string(const Instance &instance, uint64_t address, uint64_t image_base, uint64_t image_span,
+                       std::string *result) {
+    result->clear();
+    for (size_t i = 0; i < 4096 && address + i >= address; ++i) {
+        char c = 0;
+        if (!guest_read(instance, address + i, &c, 1, image_base, image_span)) return false;
+        if (!c) return true;
+        result->push_back(c);
     }
     return false;
+}
+
+bool execute_import(Instance *instance, uint64_t address) {
+    auto binding = std::find_if(instance->imports.begin(), instance->imports.end(),
+                                [address](const auto &item) { return item.second.address == address; });
+    if (binding == instance->imports.end()) return false;
+    auto &stub = binding->second;
+    const auto *host = instance->host;
+    const int stack_top = host->lua_gettop(instance->owner);
+    if (stub.ref == SPLYRA_LUA_NOREF) {
+        const auto value = instance->fixed_returns.find(binding->first);
+        if (value == instance->fixed_returns.end()) return false;
+        const uint64_t result = value->second;
+        if (uc_reg_write(instance->engine, UC_ARM64_REG_X0, &result) != UC_ERR_OK) return false;
+        uint64_t lr = 0;
+        return uc_reg_read(instance->engine, UC_ARM64_REG_X30, &lr) == UC_ERR_OK &&
+               uc_reg_write(instance->engine, UC_ARM64_REG_PC, &lr) == UC_ERR_OK;
+    }
+    std::array<uint64_t, 8> args{};
+    static const int registers[] = {UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                                    UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7};
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (uc_reg_read(instance->engine, registers[i], &args[i]) != UC_ERR_OK) {
+            instance->callback_error = "cannot read guest import arguments";
+            return false;
+        }
+    }
+    host->lua_rawgeti(instance->owner, SPLYRA_LUA_REGISTRYINDEX, stub.ref);
+    host->lua_rawgeti(instance->owner, SPLYRA_LUA_REGISTRYINDEX, reinterpret_cast<intptr_t>(instance));
+    host->lua_createtable(instance->owner, static_cast<int>(args.size()), 0);
+    for (size_t i = 0; i < args.size(); ++i) {
+        host->push_ptr(instance->owner, static_cast<uintptr_t>(args[i]));
+        host->lua_rawseti(instance->owner, -2, static_cast<int>(i + 1));
+    }
+    if (host->lua_pcall(instance->owner, 2, 1, 0) != SPLYRA_LUA_OK) {
+        size_t length = 0;
+        const char *message = host->lua_tolstring(instance->owner, -1, &length);
+        instance->callback_error.assign(message ? message : "Lua import callback failed", message ? length : 28);
+        host->lua_settop(instance->owner, stack_top);
+        return false;
+    }
+    uint64_t result = 0;
+    if (host->lua_type(instance->owner, -1) != SPLYRA_LUA_TNUMBER &&
+        !host->try_read_ptr(instance->owner, -1, reinterpret_cast<uintptr_t *>(&result))) {
+        instance->callback_error = "Lua import callback must return an integer or Ptr";
+        host->lua_settop(instance->owner, stack_top);
+        return false;
+    }
+    if (host->lua_type(instance->owner, -1) == SPLYRA_LUA_TNUMBER) {
+        const double number = host->lua_tonumber(instance->owner, -1);
+        if (!std::isfinite(number) || std::trunc(number) != number || std::abs(number) > 9007199254740991.0) {
+            instance->callback_error = "Lua import callback returned an invalid integer";
+            host->lua_settop(instance->owner, stack_top);
+            return false;
+        }
+        result = static_cast<uint64_t>(static_cast<int64_t>(number));
+    }
+    host->lua_settop(instance->owner, stack_top);
+    if (uc_reg_write(instance->engine, UC_ARM64_REG_X0, &result) != UC_ERR_OK) {
+        instance->callback_error = "cannot write guest import result";
+        return false;
+    }
+    uint64_t lr = 0;
+    if (uc_reg_read(instance->engine, UC_ARM64_REG_X30, &lr) != UC_ERR_OK ||
+        uc_reg_write(instance->engine, UC_ARM64_REG_PC, &lr) != UC_ERR_OK) {
+        instance->callback_error = "cannot return from guest import callback";
+        return false;
+    }
+    return true;
+}
+
+void on_import_code(uc_engine *engine, uint64_t address, uint32_t, void *user) {
+    auto *stub = static_cast<ImportStub *>(user);
+    auto *instance = stub->instance;
+    g_callback_instance = instance;
+    instance->host->lock_lua();
+    const bool ok = execute_import(instance, address);
+    instance->host->unlock_lua();
+    g_callback_instance = nullptr;
+    if (!ok) uc_emu_stop(engine);
+}
+
+std::string relocate_elf(Instance &instance, const uint8_t *bytes, size_t length, const Elf64_Ehdr &header,
+                         const std::vector<Elf64_Phdr> &segments, const Elf64_Phdr &dynamic_segment,
+                         uint64_t base, uint64_t min_vaddr, std::unordered_map<std::string, uint64_t> &exports) {
+    const uint64_t span = [&] {
+        uint64_t end = 0;
+        for (const auto &segment : segments) if (segment.p_type == PT_LOAD && segment.p_memsz)
+            end = std::max<uint64_t>(end, (static_cast<uint64_t>(segment.p_vaddr) + static_cast<uint64_t>(segment.p_memsz) + 0xfff) & ~uint64_t(0xfff));
+        return end - min_vaddr;
+    }();
+    if (dynamic_segment.p_offset > length || dynamic_segment.p_filesz > length - dynamic_segment.p_offset ||
+        dynamic_segment.p_filesz % sizeof(Elf64_Dyn)) return "ELF dynamic section is malformed";
+    struct Dynamic { uint64_t rela{}, rela_size{}, rela_ent{sizeof(Elf64_Rela)}, jmp{}, jmp_size{}, plt{DT_RELA};
+                     uint64_t sym{}, str{}, str_size{}, sym_ent{sizeof(Elf64_Sym)}; std::vector<std::string> needed; } d;
+    const auto *entries = reinterpret_cast<const Elf64_Dyn *>(bytes + dynamic_segment.p_offset);
+    const size_t count = dynamic_segment.p_filesz / sizeof(Elf64_Dyn);
+    for (size_t i = 0; i < count && entries[i].d_tag != DT_NULL; ++i) {
+        const auto &e = entries[i];
+        switch (e.d_tag) {
+            case DT_RELA: d.rela = e.d_un.d_ptr; break; case DT_RELASZ: d.rela_size = e.d_un.d_val; break;
+            case DT_RELAENT: d.rela_ent = e.d_un.d_val; break; case DT_JMPREL: d.jmp = e.d_un.d_ptr; break;
+            case DT_PLTRELSZ: d.jmp_size = e.d_un.d_val; break; case DT_PLTREL: d.plt = e.d_un.d_val; break;
+            case DT_SYMTAB: d.sym = e.d_un.d_ptr; break; case DT_STRTAB: d.str = e.d_un.d_ptr; break;
+            case DT_STRSZ: d.str_size = e.d_un.d_val; break; case DT_SYMENT: d.sym_ent = e.d_un.d_val; break;
+            case DT_NEEDED: d.needed.emplace_back(std::to_string(e.d_un.d_val)); break;
+        }
+    }
+    std::string error;
+    for (const auto &name : d.needed) error += (error.empty() ? "ELF declares DT_NEEDED dependencies (not loaded recursively): " : ", ") + name;
+    if (!error.empty()) return error;
+    const uint64_t image_base = base;
+    if ((d.rela_size || d.jmp_size || d.sym) && (!d.sym || !d.str || d.sym_ent != sizeof(Elf64_Sym) ||
+        d.str < min_vaddr || d.str - min_vaddr >= span || d.str_size > span - (d.str - min_vaddr) ||
+        d.sym < min_vaddr || d.sym - min_vaddr >= span)) return "ELF dynamic symbol/string tables are missing or out of bounds";
+    auto read_relas = [&](uint64_t address, uint64_t size, std::vector<Elf64_Rela> &out) {
+        if (!size) return true;
+        if (size % sizeof(Elf64_Rela) || address < min_vaddr || address - min_vaddr > span || size > span - (address - min_vaddr)) return false;
+        const size_t old = out.size(); out.resize(old + size / sizeof(Elf64_Rela));
+        return uc_mem_read(instance.engine, base + address - min_vaddr, out.data() + old, size) == UC_ERR_OK;
+    };
+    std::vector<Elf64_Rela> relas;
+    if ((d.rela_size && d.rela_ent != sizeof(Elf64_Rela)) ||
+        (d.jmp_size && (d.plt != DT_RELA || d.jmp_size % sizeof(Elf64_Rela))) ||
+        !read_relas(d.rela, d.rela_size, relas) || !read_relas(d.jmp, d.jmp_size, relas)) return "ELF RELA relocation tables are malformed or out of bounds";
+    if (d.sym > UINT64_MAX - span) return "ELF dynamic symbol table address overflows";
+    std::unordered_map<std::string, uint64_t> symbol_addresses;
+    std::vector<Elf64_Sym> symbol_table;
+    size_t symbol_count = 0;
+    const uint64_t hash_vaddr = [&]() -> uint64_t {
+        for (size_t i = 0; i < count && entries[i].d_tag != DT_NULL; ++i)
+            if (entries[i].d_tag == DT_HASH) return entries[i].d_un.d_ptr;
+        return uint64_t(0);
+    }();
+    if (hash_vaddr) {
+        uint32_t hash_header[2]{};
+        if (!guest_read(instance, base + hash_vaddr - min_vaddr, hash_header, sizeof(hash_header), base, span))
+            return "ELF DT_HASH is out of bounds";
+        symbol_count = hash_header[1];
+        if (symbol_count > (span - (d.sym - min_vaddr)) / sizeof(Elf64_Sym)) return "ELF DT_HASH symbol count is out of bounds";
+    } else {
+        uint64_t rela_symbol_count = 0;
+        for (const auto &relocation : relas) rela_symbol_count = std::max<uint64_t>(rela_symbol_count, ELF64_R_SYM(relocation.r_info));
+        const size_t relocation_symbols = static_cast<size_t>(rela_symbol_count + 1);
+        for (size_t index = 0; index < relocation_symbols; ++index) {
+            Elf64_Sym symbol{};
+            if (!guest_read(instance, base + d.sym - min_vaddr + index * sizeof(symbol), &symbol, sizeof(symbol), base, span))
+                return "ELF dynamic symbol table is out of bounds";
+            symbol_table.push_back(symbol);
+        }
+    }
+    if (hash_vaddr) symbol_table.resize(symbol_count);
+    if (hash_vaddr && symbol_count && !guest_read(instance, base + d.sym - min_vaddr, symbol_table.data(), symbol_count * sizeof(Elf64_Sym), base, span))
+        return "cannot read ELF dynamic symbol table";
+    for (const auto &symbol : symbol_table) {
+        if (symbol.st_name >= d.str_size) continue;
+        std::string name;
+        if (!read_guest_string(instance, base + d.str - min_vaddr + symbol.st_name, image_base, span, &name)) continue;
+        if (name.empty()) continue;
+        if (symbol.st_shndx == SHN_UNDEF) continue;
+        if (symbol.st_shndx != SHN_ABS && (symbol.st_value < min_vaddr || symbol.st_value >= min_vaddr + span)) continue;
+        const uint64_t address = symbol.st_shndx == SHN_ABS ? symbol.st_value : base + symbol.st_value - min_vaddr;
+        if (symbol.st_shndx != SHN_UNDEF) symbol_addresses.emplace(name, address);
+        const unsigned bind = ELF64_ST_BIND(symbol.st_info);
+        if (bind != STB_LOCAL && symbol.st_shndx != SHN_UNDEF) exports.emplace(name, address);
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    std::unordered_set<std::string> relocated_imports;
+    for (const auto &r : relas) {
+        const uint32_t type = ELF64_R_TYPE(r.r_info);
+        const uint64_t symidx = ELF64_R_SYM(r.r_info);
+        if (type == R_AARCH64_NONE) continue;
+        if (r.r_offset < min_vaddr || span < sizeof(uint64_t) || r.r_offset - min_vaddr > span - sizeof(uint64_t)) return "ELF relocation target is out of bounds";
+        uint64_t value = 0;
+        if (type == R_AARCH64_RELATIVE && !symidx) {
+            if (r.r_addend < 0 || static_cast<uint64_t>(r.r_addend) < min_vaddr || static_cast<uint64_t>(r.r_addend) >= min_vaddr + span) return "ELF relative relocation addend is outside the image";
+            value = base + static_cast<uint64_t>(r.r_addend) - min_vaddr;
+        } else if (type == R_AARCH64_ABS64 || type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT) {
+            if (symidx >= symbol_table.size()) return "ELF import symbol index is out of bounds";
+            const auto &symbol = symbol_table[symidx];
+            if (symbol.st_name >= d.str_size) return "ELF import symbol name offset is out of bounds";
+            std::string name;
+            if (!read_guest_string(instance, base + d.str - min_vaddr + symbol.st_name, image_base, span, &name)) return "ELF import symbol name is unterminated";
+            if (symbol.st_shndx != SHN_UNDEF) {
+                const auto found = symbol_addresses.find(name);
+                if (found == symbol_addresses.end()) return "defined dynamic symbol cannot be resolved: " + name;
+                value = found->second + static_cast<uint64_t>(r.r_addend);
+            } else {
+                const auto binding = instance.imports.find(name);
+                if (binding == instance.imports.end()) return "unbound ELF import: " + name;
+                if (binding->second.address == 0) return "ELF import stub has no guest address: " + name;
+                relocated_imports.emplace(name);
+                value = binding->second.address;
+            }
+        } else return "unsupported ELF relocation type " + std::to_string(type);
+        writes.emplace_back(base + r.r_offset - min_vaddr, value);
+    }
+    for (const auto &entry : symbol_addresses) exports.emplace(entry.first, entry.second);
+    for (const auto &write : writes) if (uc_mem_write(instance.engine, write.first, &write.second, sizeof(write.second)) != UC_ERR_OK)
+        return "failed applying ELF relocation";
+    for (const auto &name : relocated_imports) instance.imports.at(name).used = true;
+    (void)header;
+    return {};
 }
 
 int l_close(lua_State *L) {
     const auto *host = host_for(L);
     if (!host) return 0;
-    auto *instance = static_cast<Instance *>(host->luaL_testudata(L, 1, kMetatable));
-    if (instance) close_instance(instance);
+    auto *slot = static_cast<InstanceSlot *>(host->luaL_testudata(L, 1, kMetatable));
+    if (slot && *slot) {
+        if ((*slot)->owner != L && g_callback_instance != *slot) return fail(L, host, "Emu instance belongs to another Lua thread");
+        if ((*slot)->running) return fail(L, host, "cannot close a running Emu instance");
+        std::lock_guard<std::mutex> lock(g_mutex);
+        close_instance_locked(*slot);
+    }
     host->lua_pushboolean(L, 1);
     return 1;
 }
 
 int l_gc(lua_State *L) {
     const auto *host = host_for(L);
+    // LuaJIT may run finalizers on a coroutine sharing the owner's registry.
+    if (!host) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_hosts.empty()) host = g_hosts.begin()->second.api;
+    }
     if (!host) return 0;
-    auto *instance = static_cast<Instance *>(host->luaL_testudata(L, 1, kMetatable));
-    if (instance) {
-        close_instance(instance);
-        instance->~Instance();
+    lua_State *state = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->owner : L;
+    if (g_callback_instance) host = g_callback_instance->host;
+    auto *slot = static_cast<InstanceSlot *>(host->luaL_testudata(state, 1, kMetatable));
+    if (slot && *slot && !(*slot)->running) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        close_instance_locked(*slot);
+        delete *slot;
+        *slot = nullptr;
     }
     return 0;
 }
@@ -130,7 +418,8 @@ int l_gc(lua_State *L) {
 int l_alloc(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
-    const auto *host = host_for(L);
+    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
+    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     const auto size = host->lua_tointeger(L, 2);
     if (size <= 0 || static_cast<uint64_t>(size) > instance->heap_size - instance->heap_used) {
         host->lua_pushnil(L);
@@ -153,6 +442,7 @@ int l_map(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
     const auto *host = host_for(L);
+    if (instance->running) return fail(L, host, "cannot map memory while Emu is running");
     uint64_t address = 0;
     const auto size_arg = host->lua_tointeger(L, 3);
     const splyra_lua_Integer permissions = host->lua_gettop(L) >= 4
@@ -178,26 +468,25 @@ int l_load_elf(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
     const auto *host = host_for(L);
+    if (instance->running) return fail(L, host, "cannot load an ELF while Emu is running");
     const uint8_t *bytes = nullptr;
     size_t length = 0;
     void *handle = nullptr;
     bool image_mapped = false;
     uint64_t mapped_base = 0;
     uint64_t mapped_span = 0;
+    std::string load_error;
     if (!host->try_read_bytes(L, 2, &bytes, &length, &handle)) {
         host->lua_pushnil(L);
         host->lua_pushstring(L, "expected ELF file bytes");
         return 2;
     }
     auto fail = [&](const char *message) {
-        if (handle) host->free_bytes(handle);
-        if (image_mapped) {
-            uc_mem_unmap(instance->engine, mapped_base, mapped_span);
-            const uint64_t failed_span = (mapped_span + 0xfff) & ~uint64_t(0xfff);
-            instance->image_arena_used -= failed_span;
-        }
+        load_error = message;
+        if (handle) { host->free_bytes(handle); handle = nullptr; }
+        if (image_mapped) { uc_mem_unmap(instance->engine, mapped_base, mapped_span); image_mapped = false; }
         host->lua_pushnil(L);
-        host->lua_pushstring(L, message);
+        host->lua_pushlstring(L, load_error.data(), load_error.size());
         return 2;
     };
     if (length < sizeof(Elf64_Ehdr)) return fail("ELF header is truncated");
@@ -230,36 +519,37 @@ int l_load_elf(lua_State *L) {
         return fail("ELF has no loadable segments or image exceeds 256 MiB");
     const uint64_t span = max_vaddr - min_vaddr;
     if (span > kImageArenaSize - 0x10000)
-        return fail("ELF image is too large for the 64 MiB guest image arena");
+        return fail("ELF image is too large for the guest image arena");
     const uint64_t required_span = (span + 0xfff) & ~uint64_t(0xfff);
     if (required_span < span || instance->image_arena_used > kImageArenaSize - required_span)
         return fail("guest address space exhausted");
     if (instance->image_arena_base > UINT64_MAX - instance->image_arena_used - required_span)
         return fail("guest image address overflows");
     const uint64_t base = instance->image_arena_base + instance->image_arena_used;
+    mapped_base = base;
+    mapped_span = span;
     const auto map_result = uc_mem_map(instance->engine, base, span, UC_PROT_ALL);
     if (map_result != UC_ERR_OK) {
-        if (handle) host->free_bytes(handle);
-        host->lua_pushnil(L);
-        host->lua_pushstring(L, uc_strerror(map_result));
-        return 2;
+        return fail(uc_strerror(map_result));
     }
     image_mapped = true;
     mapped_base = base;
     mapped_span = span;
+    std::vector<uint8_t> zeros(4096, 0);
     for (const auto &segment : segments) {
         if (segment.p_type != PT_LOAD || segment.p_memsz == 0) continue;
         const uint64_t destination = base + segment.p_vaddr - min_vaddr;
         if (segment.p_filesz && uc_mem_write(instance->engine, destination, bytes + segment.p_offset, segment.p_filesz) != UC_ERR_OK) {
-            uc_mem_unmap(instance->engine, base, span);
             return fail("failed copying ELF load segment");
         }
-        if (segment.p_memsz > segment.p_filesz) {
-            std::vector<uint8_t> zeros(static_cast<size_t>(segment.p_memsz - segment.p_filesz));
-            if (uc_mem_write(instance->engine, destination + segment.p_filesz, zeros.data(), zeros.size()) != UC_ERR_OK) {
-                uc_mem_unmap(instance->engine, base, span);
+        uint64_t remaining = segment.p_memsz - segment.p_filesz;
+        uint64_t zero_address = destination + segment.p_filesz;
+        while (remaining) {
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, zeros.size()));
+            if (uc_mem_write(instance->engine, zero_address, zeros.data(), chunk) != UC_ERR_OK)
                 return fail("failed zero-initializing ELF segment");
-            }
+            zero_address += chunk;
+            remaining -= chunk;
         }
     }
     const Elf64_Phdr *dynamic_segment = nullptr;
@@ -269,170 +559,27 @@ int l_load_elf(lua_State *L) {
             break;
         }
     }
+    std::unordered_map<std::string, uint64_t> exports;
     if (dynamic_segment) {
-        instance->stub_base = instance->image_arena_base + kImageArenaSize;
-        instance->stub_used = 0;
-        if (dynamic_segment->p_offset > length || dynamic_segment->p_filesz > length - dynamic_segment->p_offset ||
-            dynamic_segment->p_filesz % sizeof(Elf64_Dyn) != 0) {
-            uc_mem_unmap(instance->engine, base, span);
-            return fail("ELF dynamic section is malformed");
-        }
-        uint64_t rela_vaddr = 0, rela_size = 0, rela_entry_size = sizeof(Elf64_Rela);
-        uint64_t jump_rela_vaddr = 0, jump_rela_size = 0, jump_rela_kind = DT_RELA;
-        uint64_t symtab_vaddr = 0, strtab_vaddr = 0, strtab_size = 0, symbol_entry_size = sizeof(Elf64_Sym);
-        const auto *dynamic = reinterpret_cast<const Elf64_Dyn *>(bytes + dynamic_segment->p_offset);
-        const size_t dynamic_count = dynamic_segment->p_filesz / sizeof(Elf64_Dyn);
-        for (size_t i = 0; i < dynamic_count && dynamic[i].d_tag != DT_NULL; ++i) {
-            if (dynamic[i].d_tag == DT_RELA) rela_vaddr = dynamic[i].d_un.d_ptr;
-            else if (dynamic[i].d_tag == DT_RELASZ) rela_size = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_RELAENT) rela_entry_size = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_JMPREL) jump_rela_vaddr = dynamic[i].d_un.d_ptr;
-            else if (dynamic[i].d_tag == DT_PLTRELSZ) jump_rela_size = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_PLTREL) jump_rela_kind = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_SYMTAB) symtab_vaddr = dynamic[i].d_un.d_ptr;
-            else if (dynamic[i].d_tag == DT_STRTAB) strtab_vaddr = dynamic[i].d_un.d_ptr;
-            else if (dynamic[i].d_tag == DT_STRSZ) strtab_size = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_SYMENT) symbol_entry_size = dynamic[i].d_un.d_val;
-            else if (dynamic[i].d_tag == DT_NEEDED) {
-                uc_mem_unmap(instance->engine, base, span);
-                return fail("ELF DT_NEEDED dependencies are unsupported; bind imports as stubs");
-            }
-        }
-        if ((rela_size || jump_rela_size) && (symbol_entry_size != sizeof(Elf64_Sym) || !symtab_vaddr || !strtab_vaddr ||
-            strtab_vaddr < min_vaddr || strtab_vaddr - min_vaddr > span || strtab_size > span - (strtab_vaddr - min_vaddr) ||
-            symtab_vaddr < min_vaddr || symtab_vaddr - min_vaddr > span)) {
-            uc_mem_unmap(instance->engine, base, span);
-            return fail("ELF dynamic symbol/string tables are missing or out of bounds");
-        }
-        std::vector<Elf64_Rela> relocations;
-        auto read_relocations = [&](uint64_t virtual_address, uint64_t byte_size) {
-            if (!byte_size) return true;
-            if (byte_size % sizeof(Elf64_Rela) != 0 || virtual_address < min_vaddr || virtual_address - min_vaddr > span ||
-                byte_size > span - (virtual_address - min_vaddr)) return false;
-            const size_t old_size = relocations.size();
-            relocations.resize(old_size + byte_size / sizeof(Elf64_Rela));
-            return uc_mem_read(instance->engine, base + virtual_address - min_vaddr,
-                               relocations.data() + old_size, byte_size) == UC_ERR_OK;
-        };
-        if ((rela_size && rela_entry_size != sizeof(Elf64_Rela)) ||
-            (jump_rela_size && (jump_rela_kind != DT_RELA || jump_rela_size % sizeof(Elf64_Rela) != 0)) ||
-            !read_relocations(rela_vaddr, rela_size) || !read_relocations(jump_rela_vaddr, jump_rela_size)) {
-            uc_mem_unmap(instance->engine, base, span);
-            return fail("ELF RELA relocation table is malformed or out of bounds");
-        }
-        bool has_supported_symbol_relocation = false;
-        for (const auto &relocation : relocations) {
-            const uint32_t relocation_type = ELF64_R_TYPE(relocation.r_info);
-            if (relocation_type == R_AARCH64_JUMP_SLOT) {
-                uc_mem_unmap(instance->engine, base, span);
-                return fail("ELF JUMP_SLOT PLT imports are unsupported; use an ABS64/GLOB_DAT function pointer");
-            }
-            if (relocation_type != R_AARCH64_RELATIVE && relocation_type != R_AARCH64_GLOB_DAT && relocation_type != R_AARCH64_ABS64) {
-                uc_mem_unmap(instance->engine, base, span);
-                return fail("unsupported ELF relocation type");
-            }
-            if (relocation_type == R_AARCH64_GLOB_DAT || relocation_type == R_AARCH64_ABS64)
-                has_supported_symbol_relocation = true;
-        }
-        if (has_supported_symbol_relocation) instance->stub_base = instance->image_arena_base + kImageArenaSize;
-        const size_t import_count = static_cast<size_t>(std::count_if(relocations.begin(), relocations.end(), [](const Elf64_Rela &relocation) {
-            const uint32_t type = ELF64_R_TYPE(relocation.r_info);
-            return type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64;
-        }));
-        if (has_supported_symbol_relocation && import_count > (kStubArenaSize - instance->image_stub_used) / sizeof(uint32_t) / 6) {
-            uc_mem_unmap(instance->engine, base, span);
-            return fail("ELF import stub arena exhausted");
-        }
-        for (const auto &relocation : relocations) {
-            const uint32_t type = ELF64_R_TYPE(relocation.r_info);
-            uint64_t value = 0;
-            if (type == R_AARCH64_RELATIVE && ELF64_R_SYM(relocation.r_info) == 0) {
-                if (relocation.r_addend < 0 || static_cast<uint64_t>(relocation.r_addend) < min_vaddr ||
-                    static_cast<uint64_t>(relocation.r_addend) >= max_vaddr) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail("ELF relative relocation addend is outside the image");
-                }
-                value = base + relocation.r_addend - min_vaddr;
-            } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64) {
-                const uint64_t symbol_index = ELF64_R_SYM(relocation.r_info);
-                if (symbol_index >= (span - (symtab_vaddr - min_vaddr)) / sizeof(Elf64_Sym)) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail("ELF import symbol index is out of bounds");
-                }
-                Elf64_Sym symbol{};
-                if (uc_mem_read(instance->engine, base + symtab_vaddr - min_vaddr + symbol_index * sizeof(symbol), &symbol, sizeof(symbol)) != UC_ERR_OK ||
-                    symbol.st_name >= strtab_size) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail("ELF import symbol metadata is invalid");
-                }
-                std::vector<char> name_buffer(strtab_size - symbol.st_name);
-                if (uc_mem_read(instance->engine, base + strtab_vaddr - min_vaddr + symbol.st_name, name_buffer.data(), name_buffer.size()) != UC_ERR_OK ||
-                    std::find(name_buffer.begin(), name_buffer.end(), '\0') == name_buffer.end()) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail("ELF import symbol name is unterminated");
-                }
-                const std::string symbol_name(name_buffer.data());
-                const auto bound = instance->import_returns.find(symbol_name);
-                if (bound == instance->import_returns.end()) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail(("unbound ELF import: " + symbol_name).c_str());
-                }
-                if (instance->used_imports.count(symbol_name)) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail(("import already used by a loaded ELF: " + symbol_name).c_str());
-                }
-                const uint64_t stub_address = instance->stub_base + instance->image_stub_used;
-                const uint64_t return_value = bound->second;
-                uint32_t code[6];
-                code[0] = 0xd2800000u | (static_cast<uint32_t>(return_value & 0xffff) << 5);
-                for (unsigned shift = 16, index = 1; shift <= 48; shift += 16, ++index)
-                    code[index] = 0xf2800000u | ((shift / 16) << 21) | (static_cast<uint32_t>((return_value >> shift) & 0xffff) << 5);
-                code[5] = 0xd65f03c0u;
-                if (uc_mem_write(instance->engine, stub_address, code, sizeof(code)) != UC_ERR_OK) {
-                    uc_mem_unmap(instance->engine, base, span);
-                    return fail("failed writing ELF import stub");
-                }
-                instance->image_stub_used += sizeof(code);
-                value = stub_address;
-                instance->used_imports.insert(symbol_name);
-                if (type == R_AARCH64_ABS64) {
-                    const uint64_t destination = base + relocation.r_offset - min_vaddr;
-                    const uint64_t destination_page = destination & ~uint64_t(0xfff);
-                    bool destination_executable = false;
-                    for (const auto &segment : segments) {
-                        if (segment.p_type == PT_LOAD && (segment.p_flags & PF_X) != 0) {
-                            const uint64_t segment_start = base + (segment.p_vaddr & ~uint64_t(0xfff)) - min_vaddr;
-                            const uint64_t segment_end = base + ((segment.p_vaddr + segment.p_memsz + 0xfff) & ~uint64_t(0xfff)) - min_vaddr;
-                            if (destination_page >= segment_start && destination_page < segment_end) destination_executable = true;
-                        }
-                    }
-                    if (destination_executable && uc_mem_protect(instance->engine, destination_page, 0x1000, UC_PROT_ALL) != UC_ERR_OK) {
-                        uc_mem_unmap(instance->engine, base, span);
-                        return fail("cannot write ABS64 import thunk into executable mapping");
-                    }
-                }
-            } else {
-                uc_mem_unmap(instance->engine, base, span);
-                return fail("unsupported ELF relocation type");
-            }
-            if (relocation.r_offset < min_vaddr || relocation.r_offset - min_vaddr > span - sizeof(value) ||
-                uc_mem_write(instance->engine, base + relocation.r_offset - min_vaddr, &value, sizeof(value)) != UC_ERR_OK) {
-                uc_mem_unmap(instance->engine, base, span);
-                return fail("failed applying ELF relocation");
-                }
-            }
+        const uint64_t old_stub_used = instance->stub_used;
+        const auto error = relocate_elf(*instance, bytes, length, header, segments, *dynamic_segment,
+                                        base, min_vaddr, exports);
+        if (!error.empty()) { instance->stub_used = old_stub_used; return fail(error.c_str()); }
     }
+    if (header.e_entry && (header.e_entry < min_vaddr || header.e_entry >= max_vaddr))
+        return fail("ELF entry point is outside the image");
     if (handle) host->free_bytes(handle);
-    instance->image_base = base;
-    instance->image_size = span;
     instance->image_arena_used += required_span;
-    instance->image_entry = base + header.e_entry - min_vaddr;
-    host->push_ptr(L, static_cast<uintptr_t>(instance->image_entry));
+    for (const auto &symbol : exports) instance->symbols.insert_or_assign(symbol.first, symbol.second);
+    host->push_ptr(L, static_cast<uintptr_t>(header.e_entry ? base + (header.e_entry - min_vaddr) : base));
     return 1;
 }
 
 int l_load_elf_file(lua_State *L) {
+    auto *instance = check_instance(L);
+    if (!instance) return 0;
     const auto *host = host_for(L);
+    if (instance->running) return fail(L, host, "cannot load an ELF while Emu is running");
     if (host->runtime_mode != SPLYRA_RUNTIME_SANDBOX)
         return host->luaL_error(L, "loadElfFile is available only in the Host Sandbox");
     size_t path_length = 0;
@@ -453,7 +600,8 @@ int l_load_elf_file(lua_State *L) {
 int l_mem_write(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
-    const auto *host = host_for(L);
+    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
+    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     uint64_t address = 0;
     const uint8_t *bytes = nullptr;
     size_t length = 0;
@@ -463,7 +611,8 @@ int l_mem_write(lua_State *L) {
         host->lua_pushstring(L, "expected an address and byte string");
         return 2;
     }
-    const auto result = uc_mem_write(instance->engine, address, bytes, length);
+    const auto result = instance->running ? UC_ERR_RESOURCE : uc_mem_write(instance->engine, address, bytes, length);
+    if (handle) host->free_bytes(handle);
     host->lua_pushboolean(L, result == UC_ERR_OK);
     return 1;
 }
@@ -475,23 +624,158 @@ int l_stub_import(lua_State *L) {
     size_t name_length = 0;
     const char *name = host->lua_tolstring(L, 2, &name_length);
     uint64_t return_value = 0;
-    if (!name || name_length == 0 || name_length > 512 || !read_address(L, 3, &return_value)) {
-        host->lua_pushnil(L);
-        host->lua_pushstring(L, "expected import symbol name and Ptr/integer return value");
-        return 2;
-    }
-    const auto existing = instance->import_returns.find(std::string(name, name_length));
+    if (!name || name_length == 0 || name_length > 512) return fail(L, host, "expected import symbol name");
     const std::string symbol(name, name_length);
-    if (instance->image_size || instance->used_imports.count(symbol) ||
-        (existing != instance->import_returns.end() && existing->second != return_value)) {
-        host->lua_pushnil(L);
-        host->lua_pushstring(L, instance->used_imports.count(symbol)
-            ? "import stub is already used by a loaded image"
-            : "import symbol is already bound to a different return value");
-        return 2;
+    const bool callback = host->lua_type(L, 3) == SPLYRA_LUA_TFUNCTION;
+    const auto existing_binding = instance->imports.find(symbol);
+    if (existing_binding != instance->imports.end() && existing_binding->second.used)
+        return fail(L, host, "cannot rebind an import after its ELF relocation was applied");
+    if (!callback && !read_address(L, 3, &return_value))
+        return fail(L, host, "expected import symbol and an integer, Ptr, or Lua function");
+    if (instance->running) return fail(L, host, "cannot change import bindings while Emu is running");
+    auto existing = instance->imports.find(symbol);
+    int reference = SPLYRA_LUA_NOREF;
+    if (callback) {
+        host->lua_pushvalue(L, 3);
+        reference = host->luaL_ref(L, SPLYRA_LUA_REGISTRYINDEX);
     }
-    instance->import_returns[symbol] = return_value;
+    if (existing != instance->imports.end() && existing->second.used)
+        return fail(L, host, "cannot rebind an import after its ELF relocation was applied");
+    if (existing == instance->imports.end()) {
+        if (instance->stub_used > kStubArenaSize - kStubSize) {
+            if (reference != SPLYRA_LUA_NOREF) host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, reference);
+            return fail(L, host, "guest import trampoline arena exhausted");
+        }
+        ImportStub stub{};
+        stub.instance = instance;
+        stub.address = instance->stub_base + instance->stub_used;
+        stub.ref = reference;
+        uint32_t code[6];
+        code[0] = callback ? 0xd4200020u : (0xd2800000u | (static_cast<uint32_t>(return_value & 0xffff) << 5));
+        for (unsigned shift = 16, index = 1; shift <= 48; shift += 16, ++index)
+            code[index] = 0xf2800000u | ((shift / 16) << 21) | (static_cast<uint32_t>((return_value >> shift) & 0xffff) << 5);
+        code[5] = 0xd65f03c0u;
+        if (uc_mem_write(instance->engine, stub.address, code, callback ? sizeof(uint32_t) : sizeof(code)) != UC_ERR_OK) {
+            if (reference != SPLYRA_LUA_NOREF) host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, reference);
+            return fail(L, host, "failed installing guest import trampoline");
+        }
+        instance->stub_used += kStubSize;
+        existing = instance->imports.emplace(symbol, stub).first;
+        existing->second.instance = instance;
+        if (callback) {
+            if (uc_hook_add(instance->engine, &existing->second.hook, UC_HOOK_CODE,
+                            reinterpret_cast<void *>(on_import_code), &existing->second,
+                            existing->second.address, existing->second.address + 3) != UC_ERR_OK) {
+                host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, reference);
+                instance->imports.erase(existing);
+                instance->stub_used -= kStubSize;
+                return fail(L, host, "failed registering Lua import callback");
+            }
+        }
+    } else {
+        if (!callback) instance->fixed_returns[symbol] = return_value;
+        if (existing->second.ref != SPLYRA_LUA_NOREF) host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, existing->second.ref);
+        existing->second.ref = reference;
+        existing->second.instance = instance;
+        if (!callback) {
+            instance->fixed_returns[symbol] = return_value;
+            uint32_t code[6];
+            code[0] = 0xd2800000u | (static_cast<uint32_t>(return_value & 0xffff) << 5);
+            for (unsigned shift = 16, index = 1; shift <= 48; shift += 16, ++index)
+                code[index] = 0xf2800000u | ((shift / 16) << 21) | (static_cast<uint32_t>((return_value >> shift) & 0xffff) << 5);
+            code[5] = 0xd65f03c0u;
+            if (uc_mem_write(instance->engine, existing->second.address, code, sizeof(code)) != UC_ERR_OK)
+                return fail(L, host, "failed writing fixed-return import stub");
+        } else {
+            instance->fixed_returns.erase(symbol);
+            const uint32_t brk = 0xd4200020u;
+            if (uc_mem_write(instance->engine, existing->second.address, &brk, sizeof(brk)) != UC_ERR_OK) {
+                host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, reference);
+                return fail(L, host, "failed writing Lua import trampoline");
+            }
+        }
+        // Keep the per-symbol code hook attached across handler replacement. Its
+        // user pointer refers to the stable ImportStub stored in this map node.
+        if (callback && !existing->second.hook && uc_hook_add(instance->engine, &existing->second.hook, UC_HOOK_CODE,
+                                    reinterpret_cast<void *>(on_import_code), &existing->second,
+                                    existing->second.address, existing->second.address + 3) != UC_ERR_OK) {
+            existing->second.ref = SPLYRA_LUA_NOREF;
+            host->luaL_unref(L, SPLYRA_LUA_REGISTRYINDEX, reference);
+            return fail(L, host, "failed registering Lua import callback");
+        }
+    }
     host->lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_symbol(lua_State *L) {
+    auto *instance = check_instance(L);
+    if (!instance) return 0;
+    const auto *host = host_for(L);
+    size_t length = 0;
+    const char *name = host->lua_tolstring(L, 2, &length);
+    if (!name || !length) return fail(L, host, "expected exported symbol name");
+    const auto found = instance->symbols.find(std::string(name, length));
+    if (found == instance->symbols.end()) return fail(L, host, "ELF exported symbol not found");
+    host->push_ptr(L, static_cast<uintptr_t>(found->second));
+    return 1;
+}
+
+int l_call(lua_State *L) {
+    auto *instance = check_instance(L);
+    if (!instance) return 0;
+    const auto *host = host_for(L);
+    const int lua_base = host->lua_gettop(L);
+    uint64_t target = 0;
+    if (host->lua_type(L, 2) == SPLYRA_LUA_TSTRING) {
+        size_t length = 0;
+        const char *name = host->lua_tolstring(L, 2, &length);
+        const auto found = name ? instance->symbols.find(std::string(name, length)) : instance->symbols.end();
+        if (found == instance->symbols.end()) return fail(L, host, "ELF exported symbol not found");
+        target = found->second;
+    } else if (!read_address(L, 2, &target)) return fail(L, host, "expected guest address or exported symbol name");
+    if (instance->running) return fail(L, host, "Emu instance is already running");
+    uint64_t sp = instance->stack_base + instance->stack_size - 16;
+    sp &= ~uint64_t(15);
+    const uint64_t sentinel = instance->sentinel;
+    if (uc_reg_write(instance->engine, UC_ARM64_REG_SP, &sp) != UC_ERR_OK ||
+        uc_reg_write(instance->engine, UC_ARM64_REG_X30, &sentinel) != UC_ERR_OK)
+        return fail(L, host, "cannot initialize guest call registers");
+    for (int reg : {UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                    UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7}) {
+        const uint64_t zero = 0;
+        if (uc_reg_write(instance->engine, reg, &zero) != UC_ERR_OK) return fail(L, host, "cannot initialize guest argument registers");
+    }
+    if (host->lua_type(L, 3) == SPLYRA_LUA_TTABLE) {
+        for (int i = 1; i <= 8; ++i) {
+            host->lua_rawgeti(L, 3, i);
+            if (host->lua_type(L, -1) == SPLYRA_LUA_TNIL) { host->lua_settop(L, lua_base); break; }
+            uint64_t value = 0;
+            if (!read_value(L, -1, &value, true)) { host->lua_settop(L, lua_base); return fail(L, host, "uc:call arguments must be integer or Ptr values"); }
+            host->lua_settop(L, lua_base);
+            const int registers[] = {UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                                     UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7};
+            uc_reg_write(instance->engine, registers[i - 1], &value);
+        }
+    } else if (host->lua_type(L, 3) != SPLYRA_LUA_TNIL && host->lua_gettop(L) >= 3)
+        return fail(L, host, "uc:call arguments must be an array table");
+    uint64_t timeout = 5000, instructions = 5000000;
+    if (host->lua_type(L, 4) == SPLYRA_LUA_TTABLE) {
+        host->lua_getfield(L, 4, "timeoutMs"); if (host->lua_type(L, -1) == SPLYRA_LUA_TNUMBER) timeout = std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, -1)); host->lua_settop(L, -2);
+        host->lua_getfield(L, 4, "maxInsn"); if (host->lua_type(L, -1) == SPLYRA_LUA_TNUMBER) instructions = std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, -1)); host->lua_settop(L, -2);
+    }
+    instance->callback_error.clear(); instance->running = true;
+    uc_err result = uc_emu_start(instance->engine, target, sentinel, timeout * 1000, instructions);
+    instance->running = false;
+    if (instance->close_requested) { std::lock_guard<std::mutex> lock(g_mutex); close_instance_locked(instance); }
+    if (instance->closed) return fail(L, host, "Emu instance was closed during guest call");
+    if (result != UC_ERR_OK || !instance->callback_error.empty()) {
+        if (!instance->callback_error.empty()) return fail(L, host, instance->callback_error.c_str());
+        return fail(L, host, uc_strerror(result));
+    }
+    uint64_t value = 0;
+    if (uc_reg_read(instance->engine, UC_ARM64_REG_X0, &value) != UC_ERR_OK) return fail(L, host, "cannot read guest call result");
+    host->push_ptr(L, static_cast<uintptr_t>(value));
     return 1;
 }
 
@@ -557,6 +841,7 @@ int l_run(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
     const auto *host = host_for(L);
+    if (instance->running) return fail(L, host, "Emu instance is already running");
     uint64_t start = 0;
     if (!read_address(L, 2, &start)) return host->luaL_error(L, "expected a Splyra.Ptr start address");
     uint64_t stop = 0;
@@ -570,6 +855,8 @@ int l_run(lua_State *L) {
         ? std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, actual_timeout_index)) : 5000;
     const auto max_instructions = host->lua_gettop(L) >= actual_count_index && host->lua_type(L, actual_count_index) == SPLYRA_LUA_TNUMBER
         ? std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, actual_count_index)) : 5000000;
+    instance->callback_error.clear();
+    instance->running = true;
     uc_err result = UC_ERR_OK;
     if (has_stop) {
         result = uc_emu_start(instance->engine, start, stop, static_cast<uint64_t>(timeout_ms) * 1000,
@@ -578,6 +865,9 @@ int l_run(lua_State *L) {
         result = uc_emu_start(instance->engine, start, 0,
                               static_cast<uint64_t>(timeout_ms) * 1000, static_cast<size_t>(max_instructions));
     }
+    instance->running = false;
+    if (instance->close_requested) { std::lock_guard<std::mutex> lock(g_mutex); close_instance_locked(instance); }
+    if (!instance->callback_error.empty()) return fail(L, host, instance->callback_error.c_str());
     if (result != UC_ERR_OK) {
         host->lua_pushnil(L);
         char error[96];
@@ -594,6 +884,7 @@ struct Method { const char *name; splyra_lua_CFunction fn; };
 const Method kMethods[] = {
     {"close", l_close}, {"alloc", l_alloc}, {"map", l_map}, {"write", l_mem_write}, {"read", l_mem_read},
     {"stubImport", l_stub_import},
+    {"symbol", l_symbol}, {"call", l_call},
     {"reg", l_reg_read}, {"setReg", l_reg_write}, {"run", l_run}, {"loadElf", l_load_elf},
     {"loadElfFile", l_load_elf_file}, {nullptr, nullptr}
 };
@@ -601,6 +892,7 @@ const Method kMethods[] = {
 int l_new(lua_State *L) {
     const auto *host = host_for(L);
     if (!host) return 0;
+    ensure_reset_callback(L, host);
     size_t arch_len = 0;
     const char *arch = host->lua_tolstring(L, 1, &arch_len);
     if (!arch || std::string(arch, arch_len) != "arm64") return host->luaL_error(L, "only arm64 emulation is supported");
@@ -615,8 +907,11 @@ int l_new(lua_State *L) {
     }
     if (!heap_size || !stack_size || heap_size > 256ULL * 1024 * 1024 || stack_size > 64ULL * 1024 * 1024)
         return host->luaL_error(L, "heapSize or stackSize is outside supported limits");
-    auto *instance = new (host->lua_newuserdata(L, sizeof(Instance))) Instance{};
+    auto **slot = static_cast<InstanceSlot *>(host->lua_newuserdata(L, sizeof(InstanceSlot)));
+    auto *instance = new Instance{};
+    *slot = instance;
     instance->owner = L;
+    instance->host = host;
     instance->heap_size = (heap_size + 0xfff) & ~uint64_t(0xfff);
     instance->stack_size = (stack_size + 0xfff) & ~uint64_t(0xfff);
     {
@@ -624,23 +919,29 @@ int l_new(lua_State *L) {
         instance->heap_base = g_next_address_space;
         instance->stack_base = g_next_address_space + 0x08000000;
         instance->image_arena_base = g_next_address_space + 0x10000000;
+        instance->stub_base = instance->image_arena_base + kImageArenaSize;
+        instance->sentinel = instance->stack_base - 0x1000;
+        instance->dispatch_index = reinterpret_cast<intptr_t>(instance);
         g_next_address_space += kAddressSpaceStride;
     }
     auto result = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &instance->engine);
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->heap_base, instance->heap_size, UC_PROT_ALL);
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->stack_base, instance->stack_size, UC_PROT_ALL);
-    if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->image_arena_base + kImageArenaSize, kStubArenaSize, UC_PROT_ALL);
+    if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->stub_base, kStubArenaSize, UC_PROT_ALL);
+    if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->sentinel, kPageSize, UC_PROT_ALL);
     if (result == UC_ERR_OK) {
         uint64_t stack_pointer = instance->stack_base + instance->stack_size - 16;
         result = uc_reg_write(instance->engine, UC_ARM64_REG_SP, &stack_pointer);
     }
     if (result != UC_ERR_OK) {
         if (instance->engine) uc_close(instance->engine);
-        instance->~Instance();
+        delete instance;
         return host->luaL_error(L, "failed to initialize Unicorn: %s", uc_strerror(result));
     }
     host->luaL_getmetatable(L, kMetatable);
     host->lua_setmetatable(L, -2);
+    host->lua_pushvalue(L, -1);
+    host->lua_rawseti(L, SPLYRA_LUA_REGISTRYINDEX, reinterpret_cast<intptr_t>(instance));
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_instances.push_back(instance);
@@ -650,7 +951,11 @@ int l_new(lua_State *L) {
 
 void reset_instances_for_all(void *) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    while (!g_instances.empty()) close_instance(g_instances.back());
+    while (!g_instances.empty()) {
+        auto *instance = g_instances.back();
+        close_instance_locked(instance);
+        if (!instance->closed) break;
+    }
     g_next_address_space = 0x10000000;
 }
 
@@ -663,14 +968,17 @@ void reset_instances_for_state(void *user) {
             ++it;
             continue;
         }
-        instance->closed = true;
-        if (instance->engine) {
-            uc_close(instance->engine);
-            instance->engine = nullptr;
-        }
-        it = g_instances.erase(it);
+        if (instance->running) { instance->close_requested = true; uc_emu_stop(instance->engine); }
+        else { close_instance_locked(instance); it = g_instances.erase(it); }
     }
     if (g_instances.empty()) g_next_address_space = 0x10000000;
+}
+
+void ensure_reset_callback(lua_State *L, const SplyraHostApi *host) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto found = g_hosts.find(L);
+    if (found == g_hosts.end() || found->second.reset_registered) return;
+    if (host->register_reset_cb(reset_instances_for_state, L)) found->second.reset_registered = true;
 }
 
 void set_function(lua_State *L, int table, const char *name, splyra_lua_CFunction fn) {
@@ -684,7 +992,7 @@ extern "C" int splyra_plugin_init(lua_State *L, const SplyraHostApi *host, const
     if (!L || !host || host->abi_version < SPLYRA_PLUGIN_ABI_VERSION || host->struct_size < sizeof(SplyraHostApi)) return -1;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_hosts[L] = host;
+        g_hosts[L] = HostState{host, false};
     }
     host->luaL_newmetatable(L, kMetatable);
     const int meta = host->lua_gettop(L);
@@ -697,7 +1005,6 @@ extern "C" int splyra_plugin_init(lua_State *L, const SplyraHostApi *host, const
     set_function(L, module, "isAvailable", l_is_available);
     set_function(L, module, "new", l_new);
     host->lua_remove(L, meta);
-    host->register_reset_cb(reset_instances_for_state, L);
     return 1;
 }
 

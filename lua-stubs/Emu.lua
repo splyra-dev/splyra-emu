@@ -24,11 +24,25 @@ function EmuInstance:close() end
 function EmuInstance:alloc(size) end
 
 ---@param symbol string ELF import symbol name.
----@param returnValue Ptr|integer Value returned in x0 by the generated guest stub.
---- Register before loading an ELF image. Each instance supports one import binding.
+---@param handler integer|Ptr|fun(emu: EmuInstance, args: Ptr[]): integer|Ptr
+---Integer handlers return a fixed x0 value; functions receive x0..x7 as Ptr values.
+---Register before loading an ELF image. Rebinding before relocation replaces its handler.
+---After an ELF relocates the name, rebinding returns an error.
 ---@return boolean? success
 ---@return string? error
 function EmuInstance:stubImport(symbol, returnValue) end
+
+---@param symbol string Exported dynamic function symbol.
+---@return Ptr? address
+---@return string? error
+function EmuInstance:symbol(symbol) end
+
+---@param addressOrSymbol Ptr|string Guest address or exported function name.
+---@param args? (Ptr|integer)[] Up to eight integer/Ptr arguments, placed in x0..x7.
+---@param opts? {timeoutMs: integer, maxInsn: integer}
+---@return Ptr? x0 Return value.
+---@return string? error
+function EmuInstance:call(addressOrSymbol, args, opts) end
 
 ---@param address Ptr
 ---@param size integer
@@ -67,7 +81,7 @@ function EmuInstance:setReg(register, value) end
 ---@return string? error
 function EmuInstance:run(start, stop, timeoutMs, maxInsn) end
 
----@param bytes string|ByteArray|ByteBuffer ELF64 AArch64 ET_DYN image bytes.
+---@param bytes string|ByteArray|ByteBuffer ELF64 little-endian AArch64 ET_DYN image bytes.
 ---@return Ptr? entry Guest address of the ELF entry point.
 ---@return string? error
 function EmuInstance:loadElf(bytes) end

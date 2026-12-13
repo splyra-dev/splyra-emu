@@ -3,10 +3,9 @@
 Independent ARM64 emulation plugin for Splyra. Stage 1 provides a Unicorn-backed
 ARM64 instance, mapped virtual heap and stack, register and memory access,
 bounded execution, and reset cleanup. Stage 2 adds ELF64 AArch64 `ET_DYN`
-segment loading and `R_AARCH64_RELATIVE` relocations. Stage 3 adds explicit
-fixed-return import stubs and `R_AARCH64_ABS64` / `R_AARCH64_GLOB_DAT`
-relocations. Automatic dependency loading and Lua callbacks from guest imports
-remain unsupported.
+segment loading and `R_AARCH64_RELATIVE` relocations. Stage 4 adds multiple
+named imports, RELA `R_AARCH64_JUMP_SLOT` PLT bindings, Lua callbacks, exported
+dynamic symbol lookup, and bounded guest function calls.
 
 ## Build
 
@@ -56,21 +55,32 @@ Register indices are zero-based (`x0` = 0 through `x30` = 30); 64-bit address va
 Splyra `Ptr` values. `uc:map(address, size, permissions)` maps guest code/data;
 permissions use Unicorn bits 1 (read), 2 (write), and 4 (execute).
 
-`uc:stubImport(symbol, returnValue)` registers a fixed return value (placed in
-guest `x0`) for an imported symbol. One instance currently supports one import
-binding; register it before calling `loadElf`. The loader emits a small AArch64
-`movz`/`movk`/`ret` thunk and resolves
-the ELF's `ABS64` and `GLOB_DAT` RELA entries to that thunk. `ABS64`/`GLOB_DAT`
-function pointers can call the thunk directly. `uc:run` requires an explicit stop
-address for deterministic function execution, or a timeout/instruction budget.
-The stub area is reserved separately from the ELF image. Ordinary `JUMP_SLOT` PLT imports are explicitly rejected
-until a compatible PLT resolver is implemented. Any unbound
-import fails the load with its symbol name. `DT_NEEDED` shared-library loading,
-callbacks into Lua, and non-RELA PLT relocations are not supported.
+`uc:stubImport(symbol, handler)` binds any number of imported names. Integer or
+`Ptr` handlers retain the `movz`/`movk`/`ret` fixed-return path; function handlers
+receive `(emu, args)`, where `args[1..8]` contain guest `x0..x7` as `Ptr` values.
+The callback's integer/`Ptr` result is written to `x0`, and execution returns
+through `LR`. Rebinding a name replaces its handler without changing its guest
+trampoline address when rebound before relocation. Once any ELF has relocated
+that import name, rebinding returns a clear error because existing GOT slots
+already point at the active trampoline. Invalid callback results and Lua errors
+stop emulation and return `nil, error`.
+
+The loader supports `R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`,
+`R_AARCH64_GLOB_DAT`, and RELA `R_AARCH64_JUMP_SLOT`, resolved through the same
+named binding table. Unbound imports are reported by symbol name. Declared
+`DT_NEEDED` libraries are reported but not recursively loaded; non-RELA PLT
+relocations are unsupported.
+
+`uc:symbol(name)` returns a defined dynamic symbol as a guest `Ptr`.
+`uc:call(addressOrSymbol, args, opts)` invokes a guest function with up to eight
+integer/`Ptr` arguments in `x0..x7`, a 16-byte-aligned guest stack and an LR
+sentinel. `opts.timeoutMs` and `opts.maxInsn` bound execution. The result is
+`x0` as a `Ptr`, or `nil, error`. Variadic functions, floating-point arguments
+and arguments beyond `x7` are unsupported.
 
 `uc:loadElf(bytes)` loads an in-memory ELF64 little-endian AArch64 `ET_DYN`
-image, maps its `PT_LOAD` segments into guest memory, applies `R_AARCH64_RELATIVE`
-and supported import RELA entries, and returns its guest entry address. On Host
+image, maps its `PT_LOAD` segments into guest memory, applies supported RELA
+entries, records defined dynamic symbols, and returns its guest entry address. On Host
 Sandbox, `uc:loadElfFile(path)` reads an app-accessible file and uses the same
 loader.
 

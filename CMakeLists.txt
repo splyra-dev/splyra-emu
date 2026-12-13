@@ -36,7 +36,7 @@ if(BUILD_TESTING)
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so"
         COMMAND "${SPLYRA_EMU_CLANG}" --target=aarch64-linux-android24 -fPIC -c
                 -o "${SPLYRA_EMU_FIXTURE_OBJECT}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/emu_fixture.S"
-        COMMAND "${SPLYRA_EMU_LLD}" -shared --unresolved-symbols=ignore-all -e _start
+        COMMAND "${SPLYRA_EMU_LLD}" -shared --export-dynamic --unresolved-symbols=ignore-all -e _start
                 -o "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so" "${SPLYRA_EMU_FIXTURE_OBJECT}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/emu_fixture.S"
         VERBATIM)
@@ -47,4 +47,18 @@ if(BUILD_TESTING)
     target_compile_definitions(emu_engine_test PRIVATE SPLYRA_EMU_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so")
     add_dependencies(emu_engine_test emu_fixture)
     add_test(NAME emu_engine_smoke COMMAND emu_engine_test)
+
+    find_path(LUAJIT_INCLUDE_DIR luajit.h PATH_SUFFIXES luajit-2.1 luajit-2.0)
+    find_library(LUAJIT_LIBRARY NAMES luajit-5.1 luajit)
+    if(LUAJIT_INCLUDE_DIR AND LUAJIT_LIBRARY)
+        add_executable(emu_plugin_test tests/emu_plugin_test.cpp)
+        target_include_directories(emu_plugin_test PRIVATE include "${LUAJIT_INCLUDE_DIR}")
+        target_link_libraries(emu_plugin_test PRIVATE "${LUAJIT_LIBRARY}" ${CMAKE_DL_LIBS})
+        target_compile_definitions(emu_plugin_test PRIVATE
+            SPLYRA_EMU_PLUGIN_PATH="$<TARGET_FILE:splyra_emu>"
+            SPLYRA_EMU_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so")
+        add_dependencies(emu_plugin_test emu_fixture)
+        add_test(NAME emu_plugin_integration COMMAND emu_plugin_test)
+        set_tests_properties(emu_plugin_integration PROPERTIES ENVIRONMENT "SPLYRA_EMU_PLUGIN_PATH=$<TARGET_FILE:splyra_emu>")
+    endif()
 endif()
