@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(splyra_emu LANGUAGES C CXX)
+set(SPLYRA_EMU_VERSION "0.1.0" CACHE STRING "Splyra Emu plugin version")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +25,7 @@ add_library(splyra_emu SHARED src/emu_plugin.cpp)
 target_include_directories(splyra_emu PRIVATE include "${UNICORN_SOURCE_DIR}/include")
 target_link_libraries(splyra_emu PRIVATE unicorn_static)
 target_compile_options(splyra_emu PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra -Werror)
+target_compile_definitions(splyra_emu PRIVATE SPLYRA_EMU_VERSION="${SPLYRA_EMU_VERSION}")
 target_link_options(splyra_emu PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 set_target_properties(splyra_emu PROPERTIES OUTPUT_NAME splyra_emu)
 

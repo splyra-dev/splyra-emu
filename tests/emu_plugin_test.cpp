@@ -11,6 +11,8 @@ extern "C" {
 #include <vector>
 #include <sstream>
 #include <cstdlib>
+#include <cstring>
+#include <elf.h>
 
 namespace {
 void get_metatable(lua_State *L, const char *name) { luaL_getmetatable(L, name); }
@@ -19,6 +21,19 @@ using Init = int (*)(lua_State *, const SplyraHostApi *, const char *);
 using Deinit = void (*)();
 void (*reset_callback)(void *);
 void *reset_user;
+void force_gnu_hash_only(std::string *elf) {
+    Elf64_Ehdr header{};
+    std::memcpy(&header, elf->data(), sizeof(header));
+    std::vector<Elf64_Phdr> segments(header.e_phnum);
+    std::memcpy(segments.data(), elf->data() + header.e_phoff, segments.size() * sizeof(Elf64_Phdr));
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_DYNAMIC) continue;
+        auto *entries = reinterpret_cast<Elf64_Dyn *>(elf->data() + segment.p_offset);
+        const size_t count = segment.p_filesz / sizeof(Elf64_Dyn);
+        for (size_t i = 0; i < count && entries[i].d_tag != DT_NULL; ++i)
+            if (entries[i].d_tag == DT_HASH) entries[i].d_tag = DT_DEBUG;
+    }
+}
 int push_ptr(lua_State *L, uintptr_t address) {
     if (!address) { lua_pushnil(L); return 1; }
     auto *value = static_cast<uintptr_t *>(lua_newuserdata(L, sizeof(address)));
@@ -34,7 +49,9 @@ int push_ptr(lua_State *L, uintptr_t address) {
         const int pointer_index = lua_isuserdata(state, 1) ? 1 : 2;
         const int number_index = pointer_index == 1 ? 2 : 1;
         const uintptr_t base = *static_cast<uintptr_t *>(lua_touserdata(state, pointer_index));
-        const uintptr_t offset = static_cast<uintptr_t>(luaL_checkinteger(state, number_index));
+        const uintptr_t offset = lua_isuserdata(state, number_index)
+            ? *static_cast<uintptr_t *>(lua_touserdata(state, number_index))
+            : static_cast<uintptr_t>(luaL_checkinteger(state, number_index));
         auto *result = static_cast<uintptr_t *>(lua_newuserdata(state, sizeof(uintptr_t)));
         *result = base + offset;
         luaL_getmetatable(state, "TestPtr");
@@ -87,6 +104,7 @@ int main() {
     host.lua_setmetatable = lua_setmetatable; host.lua_getmetatable = lua_getmetatable; host.luaL_checkudata = luaL_checkudata;
     host.luaL_testudata = luaL_testudata; host.luaL_ref = luaL_ref; host.luaL_unref = luaL_unref;
     host.lua_pcall = lua_pcall; host.lua_error = lua_error; host.luaL_error = luaL_error;
+    host.log_msg = [](int, const char *, const char *, size_t) {};
     host.lock_lua = [] {}; host.unlock_lua = [] {}; host.push_ptr = push_ptr; host.try_read_ptr = try_ptr;
     host.try_read_bytes = read_bytes; host.free_bytes = free_bytes; host.register_reset_cb = register_reset;
     if (!init || !deinit || !init(L, &host, "Emu")) return 1;
@@ -103,12 +121,63 @@ int main() {
         "local s,se=uc:symbol('fixture_callback_entry'); assert(s,se or 'callback export'); local vc,ec=uc:call(s); assert(vc, ec or 'callback call'); assert(tostring(vc)==\"0x2a\", tostring(vc)); "
         "assert(uc:close())";
     if (run(L, integration)) return 1;
+    if (run(L, "local emu=assert(Emu.new('arm64')); "
+               "assert(emu:stubImport('emu_add', 0)); "
+               "assert(emu:stubImport('emu_mul', 0x112233445566)); "
+               "local entry=assert(emu:loadElf(fixture_bytes)); "
+               "local result,error=emu:call(entry); assert(result,error); "
+               "assert(tostring(result)=='0x112233445566', tostring(result)); "
+               "local fixed=assert(emu:symbol('fixture_fixed_entry')); "
+               "local fixed_result,fixed_error=emu:call(fixed); assert(fixed_result,fixed_error); "
+               "assert(tostring(fixed_result)=='0x112233445566', tostring(fixed_result)); assert(emu:close())")) return 1;
+    if (run(L, "local a=assert(Emu.new('arm64')); local b=assert(Emu.new('arm64')); "
+               "local c=assert(Emu.new('arm64')); a=nil; b=nil; c=nil; collectgarbage();")) return 1;
+    reset_callback(reset_user);
+    std::ifstream gnu_input(SPLYRA_EMU_FIXTURE_PATH, std::ios::binary);
+    std::string gnu_bytes((std::istreambuf_iterator<char>(gnu_input)), std::istreambuf_iterator<char>());
+    force_gnu_hash_only(&gnu_bytes);
+    lua_pushlstring(L, gnu_bytes.data(), gnu_bytes.size()); lua_setglobal(L, "gnu_hash_fixture_bytes");
+    if (run(L, "local emu=assert(Emu.new('arm64')); assert(emu:stubImport('emu_add',42)); "
+               "assert(emu:stubImport('emu_mul',6)); assert(emu:loadElf(gnu_hash_fixture_bytes)); "
+               "assert(emu:symbol('fixture_callback_entry')); assert(emu:close())")) return 1;
+    std::ifstream needed_input(SPLYRA_EMU_FIXTURE_PATH, std::ios::binary);
+    std::string needed_bytes((std::istreambuf_iterator<char>(needed_input)), std::istreambuf_iterator<char>());
+    Elf64_Ehdr needed_header{};
+    std::memcpy(&needed_header, needed_bytes.data(), sizeof(needed_header));
+    std::vector<Elf64_Phdr> needed_segments(needed_header.e_phnum);
+    std::memcpy(needed_segments.data(), needed_bytes.data() + needed_header.e_phoff, needed_segments.size() * sizeof(Elf64_Phdr));
+    for (const auto &segment : needed_segments) {
+        if (segment.p_type != PT_DYNAMIC) continue;
+        auto *entries = reinterpret_cast<Elf64_Dyn *>(needed_bytes.data() + segment.p_offset);
+        const size_t count = segment.p_filesz / sizeof(Elf64_Dyn);
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i].d_tag == DT_NULL) {
+                entries[i].d_tag = DT_NEEDED;
+                entries[i].d_un.d_val = 1;
+                entries[i + 1].d_tag = DT_NULL;
+                break;
+            }
+        }
+        break;
+    }
+    lua_pushlstring(L, needed_bytes.data(), needed_bytes.size()); lua_setglobal(L, "needed_fixture_bytes");
+    if (run(L, "local emu=assert(Emu.new('arm64')); assert(emu:stubImport('emu_add',42)); "
+        "assert(emu:stubImport('emu_mul',6)); assert(emu:loadElf(needed_fixture_bytes)); "
+               "assert(emu:info():find('fixture_entry',1,true), emu:info()); assert(emu:close())")) return 1;
     if (!reset_callback) return 1;
-    lua_gc(L, LUA_GCCOLLECT, 0);
+    if (run(L, "local emu=assert(Emu.new('arm64')); local address=assert(emu:alloc(16)); "
+               "assert(emu:stubImport('emu_add', function(self,args) "
+               "assert(self:write(address,'callback')); return 42 end)); "
+               "assert(emu:stubImport('emu_mul',0)); assert(emu:loadElf(fixture_bytes)); "
+               "local entry=assert(emu:symbol('fixture_callback_entry')); assert(emu:call(entry)); "
+               "assert(emu:read(address,8)=='callback');")) return 1;
     reset_callback(reset_user);
     reset_callback(reset_user);
-    const std::string after_reset = "local uc=assert(Emu.new('arm64')); assert(uc:close())";
+    const std::string after_reset = "local a=assert(Emu.new('arm64')); local b=assert(Emu.new('arm64')); "
+                                    "local c=assert(Emu.new('arm64'));";
     if (run(L, after_reset)) return 1;
+    reset_callback(reset_user);
+    if (run(L, "collectgarbage(); collectgarbage(); local emu=assert(Emu.new('arm64')); assert(emu:close())")) return 1;
     deinit(); lua_close(L); dlclose(plugin_handle);
     std::cout << "ELF JUMP_SLOT, callback, export and reset integration passed\n";
     return 0;

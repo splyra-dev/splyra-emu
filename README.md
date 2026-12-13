@@ -68,8 +68,10 @@ stop emulation and return `nil, error`.
 The loader supports `R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`,
 `R_AARCH64_GLOB_DAT`, and RELA `R_AARCH64_JUMP_SLOT`, resolved through the same
 named binding table. Unbound imports are reported by symbol name. Declared
-`DT_NEEDED` libraries are reported but not recursively loaded; non-RELA PLT
-relocations are unsupported.
+`DT_NEEDED` library names are available in `uc:info()` but are not recursively
+loaded; unresolved imports still fail relocation by symbol name. Non-RELA PLT
+relocations are unsupported. Both SysV `DT_HASH` and GNU `DT_GNU_HASH` symbol
+tables are supported for exported dynamic symbol enumeration.
 
 `uc:symbol(name)` returns a defined dynamic symbol as a guest `Ptr`.
 `uc:call(addressOrSymbol, args, opts)` invokes a guest function with up to eight

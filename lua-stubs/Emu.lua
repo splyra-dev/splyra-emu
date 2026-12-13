@@ -30,12 +30,15 @@ function EmuInstance:alloc(size) end
 ---After an ELF relocates the name, rebinding returns an error.
 ---@return boolean? success
 ---@return string? error
-function EmuInstance:stubImport(symbol, returnValue) end
+function EmuInstance:stubImport(symbol, handler) end
 
 ---@param symbol string Exported dynamic function symbol.
 ---@return Ptr? address
 ---@return string? error
 function EmuInstance:symbol(symbol) end
+
+---@return string ELF load notes, including declared DT_NEEDED libraries.
+function EmuInstance:info() end
 
 ---@param addressOrSymbol Ptr|string Guest address or exported function name.
 ---@param args? (Ptr|integer)[] Up to eight integer/Ptr arguments, placed in x0..x7.
