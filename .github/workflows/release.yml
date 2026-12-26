@@ -36,7 +36,7 @@ jobs:
         run: |
           cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPLYRA_EMU_VERSION="${{ steps.ver.outputs.version }}"
           cmake --build build/host
-          ctest --test-dir build/host --output-on-failure
+          ctest --test-dir build/host --output-on-failure --no-tests=error
 
       - name: Install Android NDK
         run: |

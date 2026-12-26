@@ -24,9 +24,9 @@ add_subdirectory("${UNICORN_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/unicorn" E
 add_library(splyra_emu SHARED src/emu_plugin.cpp)
 target_include_directories(splyra_emu PRIVATE include "${UNICORN_SOURCE_DIR}/include")
 target_link_libraries(splyra_emu PRIVATE unicorn_static)
-target_compile_options(splyra_emu PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra -Werror)
+target_compile_options(splyra_emu PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
 target_compile_definitions(splyra_emu PRIVATE SPLYRA_EMU_VERSION="${SPLYRA_EMU_VERSION}")
-target_link_options(splyra_emu PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+target_link_options(splyra_emu PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,--gc-sections")
 set_target_properties(splyra_emu PROPERTIES OUTPUT_NAME splyra_emu)
 
 include(CTest)

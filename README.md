@@ -129,7 +129,7 @@ ANDROID_NDK_HOME=/path/to/ndk cmake -S . -B build/android-arm64 -G Ninja \
 cmake --build build/android-arm64 --target splyra_emu
 ```
 
-You can also use the helper script `./scripts/build_unicorn.sh` (host) or `./scripts/build_unicorn.sh android`.
+You can also use the helper script `./scripts/build_unicorn.sh` (host `Release`) or `./scripts/build_unicorn.sh android` (auto-detects the Android NDK from `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `NDK_HOME`, or common SDK roots, and outputs a stripped `Release` `build/android-arm64/libsplyra_emu.so`). Set `CMAKE_BUILD_TYPE=RelWithDebInfo` or `NO_STRIP=1` to keep debug symbols.
 
 ## Current Limitations
 
