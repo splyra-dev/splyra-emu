@@ -30,7 +30,7 @@ target_link_options(splyra_emu PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOU
 set_target_properties(splyra_emu PROPERTIES OUTPUT_NAME splyra_emu)
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     find_program(SPLYRA_EMU_CLANG clang REQUIRED)
     find_program(SPLYRA_EMU_LLD ld.lld REQUIRED)
     set(SPLYRA_EMU_FIXTURE_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.o")

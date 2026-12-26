@@ -27,6 +27,8 @@ constexpr uint64_t kImageArenaSize = 0x08000000;
 constexpr uint64_t kStubArenaSize = 0x00100000;
 constexpr uint64_t kStubSize = 32;
 constexpr uint64_t kPageSize = 0x1000;
+constexpr uint64_t kTlsCanaryOffset = 0x28;
+constexpr uint64_t kTlsStackCanary = 0x53504c5952414300ULL;
 uint64_t g_next_address_space = 0x10000000;
 const SplyraPluginMeta kMeta{1, "splyra-emu", "Emu", SPLYRA_EMU_VERSION, "ARM64 Unicorn execution plugin"};
 std::mutex g_mutex;
@@ -57,6 +59,7 @@ struct Instance {
     uint64_t image_arena_used{};
     uint64_t stub_base{};
     uint64_t stub_used{};
+    uint64_t tls_base{};
     uint64_t sentinel{};
     std::unordered_map<std::string, ImportStub> imports;
     std::unordered_map<std::string, uint64_t> fixed_returns;
@@ -123,7 +126,20 @@ void release_active_self(Instance *instance, int reference) {
 const SplyraHostApi *host_for(lua_State *L) {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = g_hosts.find(L);
-    return it == g_hosts.end() ? nullptr : it->second.api;
+    if (it != g_hosts.end()) return it->second.api;
+    if (g_callback_instance) return g_callback_instance->host;
+    if (g_hosts.size() == 1) return g_hosts.begin()->second.api;
+    return nullptr;
+}
+
+// ABI's push_ptr(L, 0) pushes nil; return integer 0 for zero guest values so
+// `local r, err = assert(uc:call(...))` and `uc:reg(0)` do not treat 0 as nil.
+void push_u64_value(lua_State *L, const SplyraHostApi *host, uint64_t value) {
+    if (value == 0) {
+        host->lua_pushinteger(L, 0);
+    } else {
+        host->push_ptr(L, static_cast<uintptr_t>(value));
+    }
 }
 
 int fail(lua_State *L, const SplyraHostApi *host, const char *message) {
@@ -140,12 +156,12 @@ int l_is_available(lua_State *L) {
 }
 
 Instance *check_instance(lua_State *L) {
-    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
-    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
+    const auto *host = host_for(L);
     if (!host) return nullptr;
     auto *slot = static_cast<InstanceSlot *>(host->luaL_checkudata(L, 1, kMetatable));
     auto *instance = slot ? *slot : nullptr;
-    if (!instance || (instance->owner != L && g_callback_instance != instance) || instance->closed ||
+    const bool same_host = instance && (instance->owner == L || g_callback_instance == instance || host == instance->host);
+    if (!instance || !same_host || instance->closed ||
         (instance->close_requested && g_callback_instance != instance)) {
         host->luaL_error(L, "Emu instance is closed");
         return nullptr;
@@ -154,7 +170,6 @@ Instance *check_instance(lua_State *L) {
 }
 
 bool read_value(lua_State *L, int index, uint64_t *address, bool signed_number = false) {
-    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     const auto *host = host_for(L);
     if (!host) return false;
     if (host->lua_type(L, index) == SPLYRA_LUA_TNUMBER) {
@@ -172,7 +187,6 @@ bool read_value(lua_State *L, int index, uint64_t *address, bool signed_number =
 }
 
 bool read_address(lua_State *L, int index, uint64_t *address) {
-    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
     return read_value(L, index, address);
 }
 
@@ -225,7 +239,7 @@ bool execute_import(Instance *instance, uint64_t address) {
                       instance->active_self_ref.load(std::memory_order_acquire));
     host->lua_createtable(instance->owner, static_cast<int>(args.size()), 0);
     for (size_t i = 0; i < args.size(); ++i) {
-        host->push_ptr(instance->owner, static_cast<uintptr_t>(args[i]));
+        push_u64_value(instance->owner, host, args[i]);
         host->lua_rawseti(instance->owner, -2, static_cast<int>(i + 1));
     }
     if (host->lua_pcall(instance->owner, 2, 1, 0) != SPLYRA_LUA_OK) {
@@ -482,8 +496,7 @@ int l_gc(lua_State *L) {
 int l_alloc(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
-    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
-    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
+    const auto *host = host_for(L);
     const auto size = host->lua_tointeger(L, 2);
     if (size <= 0 || static_cast<uint64_t>(size) > instance->heap_size - instance->heap_used) {
         host->lua_pushnil(L);
@@ -665,8 +678,7 @@ int l_load_elf_file(lua_State *L) {
 int l_mem_write(lua_State *L) {
     auto *instance = check_instance(L);
     if (!instance) return 0;
-    const auto *host = g_callback_instance && g_callback_instance->owner != L ? g_callback_instance->host : host_for(L);
-    if (g_callback_instance && g_callback_instance->owner != L) L = g_callback_instance->owner;
+    const auto *host = host_for(L);
     uint64_t address = 0;
     const uint8_t *bytes = nullptr;
     size_t length = 0;
@@ -855,7 +867,7 @@ int l_call(lua_State *L) {
     }
     uint64_t value = 0;
     if (uc_reg_read(instance->engine, UC_ARM64_REG_X0, &value) != UC_ERR_OK) return fail(L, host, "cannot read guest call result");
-    host->push_ptr(L, static_cast<uintptr_t>(value));
+    push_u64_value(L, host, value);
     return 1;
 }
 
@@ -899,7 +911,7 @@ int l_reg_read(lua_State *L) {
         host->lua_pushstring(L, uc_strerror(result));
         return 2;
     }
-    host->push_ptr(L, static_cast<uintptr_t>(value));
+    push_u64_value(L, host, value);
     return 1;
 }
 
@@ -909,7 +921,7 @@ int l_reg_write(lua_State *L) {
     const auto *host = host_for(L);
     const auto reg = host->lua_tointeger(L, 2);
     uint64_t value = 0;
-    if (reg < 0 || reg > 30 || !read_address(L, 3, &value))
+    if (reg < 0 || reg > 30 || !read_value(L, 3, &value, true))
         return host->luaL_error(L, "expected register index 0..30 and Ptr/integer value");
     const int register_id = reg <= 28
         ? UC_ARM64_REG_X0 + static_cast<int>(reg)
@@ -1009,6 +1021,7 @@ int l_new(lua_State *L) {
         instance->stack_base = g_next_address_space + 0x08000000;
         instance->image_arena_base = g_next_address_space + 0x10000000;
         instance->stub_base = instance->image_arena_base + kImageArenaSize;
+        instance->tls_base = instance->stub_base + kStubArenaSize;
         instance->sentinel = instance->stack_base - 0x1000;
         g_next_address_space += kAddressSpaceStride;
     }
@@ -1016,6 +1029,15 @@ int l_new(lua_State *L) {
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->heap_base, instance->heap_size, UC_PROT_ALL);
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->stack_base, instance->stack_size, UC_PROT_ALL);
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->stub_base, kStubArenaSize, UC_PROT_ALL);
+    if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->tls_base, kPageSize, UC_PROT_READ | UC_PROT_WRITE);
+    if (result == UC_ERR_OK) {
+        const uint64_t canary = kTlsStackCanary;
+        result = uc_mem_write(instance->engine, instance->tls_base + kTlsCanaryOffset, &canary, sizeof(canary));
+    }
+    if (result == UC_ERR_OK) {
+        const uint64_t tpidr = instance->tls_base;
+        result = uc_reg_write(instance->engine, UC_ARM64_REG_TPIDR_EL0, &tpidr);
+    }
     if (result == UC_ERR_OK) result = uc_mem_map(instance->engine, instance->sentinel, kPageSize, UC_PROT_ALL);
     if (result == UC_ERR_OK) {
         uint64_t stack_pointer = instance->stack_base + instance->stack_size - 16;

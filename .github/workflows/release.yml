@@ -58,6 +58,7 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
             -DSPLYRA_EMU_VERSION="${{ steps.ver.outputs.version }}"
           cmake --build build/android-arm64 --target splyra_emu
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -82,6 +83,15 @@ jobs:
           (cd dist && sha256sum libsplyra_emu.so splyra-emu-*.zip > SHA256SUMS.txt)
           ls -lh dist/
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 .github/scripts/gen_release_notes.py \
+            --tag "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --output dist/RELEASE_NOTES.md \
+            --tg-output dist/TG_NOTES.txt
+
       - name: Upload workflow artifacts (manual test run)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
@@ -96,7 +106,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/libsplyra_emu.so
             dist/splyra-emu-*.zip
@@ -113,4 +123,5 @@ jobs:
             --kind emu \
             --tag "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \
+            --notes-file dist/TG_NOTES.txt \
             --files dist/libsplyra_emu.so dist/splyra-emu-*.zip

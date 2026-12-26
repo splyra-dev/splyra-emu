@@ -1,92 +1,148 @@
 # Splyra Emu
 
-Independent ARM64 emulation plugin for Splyra. Stage 1 provides a Unicorn-backed
-ARM64 instance, mapped virtual heap and stack, register and memory access,
-bounded execution, and reset cleanup. Stage 2 adds ELF64 AArch64 `ET_DYN`
-segment loading and `R_AARCH64_RELATIVE` relocations. Stage 4 adds multiple
-named imports, RELA `R_AARCH64_JUMP_SLOT` PLT bindings, Lua callbacks, exported
-dynamic symbol lookup, and bounded guest function calls.
+ARM64 offline emulation plugin for [Splyra](https://github.com/splyra-dev/Splyra), powered by **Unicorn Engine 2.1.4**.
 
-## Build
+Load standalone AArch64 `.so` binaries directly inside Splyra's Host Sandbox (no target app launch required), stub external imports with fixed values or Lua callbacks, inspect guest memory/registers, and call exported native functions with bounded execution.
 
-Initialize the pinned Unicorn Engine 2.1.4 submodule and build on a host:
+## Features
+
+- Unicorn 2.1.4 AArch64 engine behind Splyra Native Plugin C ABI v1 (zero LuaJIT linking; only 3 exported entrypoints).
+- Pre-mapped guest heap, stack, stub trampoline arena, LR return sentinel, and dummy TLS page (`TPIDR_EL0` with stack canary at `+0x28` for `-fstack-protector` binaries).
+- ELF64 little-endian AArch64 `ET_DYN` loader supporting `PT_LOAD`, `R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`, `R_AARCH64_GLOB_DAT`, and RELA `R_AARCH64_JUMP_SLOT`.
+- Exported dynamic symbol resolution for both SysV `DT_HASH` and GNU `DT_GNU_HASH`.
+- Multi-import stubbing: fixed 64-bit integer/`Ptr` returns (`movz`/`movk`/`ret`) or live Lua callbacks with full guest `read`/`write`/`reg` access (including from coroutines).
+- Safe reset and GC lifecycle cleanup integrated with `Splyra.reset()`.
+
+## Installation
+
+### Via Splyra CLI (recommended)
 
 ```sh
-git submodule update --init --recursive
-./scripts/build_unicorn.sh
+./splyra plugin install emu
+./splyra plugin list
 ```
 
-For Android ARM64, install the Android NDK and run:
+### Via Splyra App
 
-```sh
-ANDROID_NDK_HOME=/path/to/ndk ./scripts/build_unicorn.sh android
-```
+Download `libsplyra_emu.so` (or `splyra-emu-<version>-arm64-v8a.zip`) from [GitHub Releases](https://github.com/splyra-dev/splyra-emu/releases), then import it from **Splyra → Plugins**.
 
-The CI workflow builds both the host smoke test and Android `arm64-v8a` shared
-library. Device loading and Splyra Lua ABI behavior still require an Android
-Host Sandbox test.
-
-The Android plugin is intended for `arm64-v8a`. The C ABI header is in
-`include/splyra_plugin.h`; plugins use the host Lua function table and do not
-link LuaJIT. The exported symbol allowlist is in `exports.map`.
-
-## Current Lua API
+## Quick Start
 
 ```lua
 local Emu = require("Emu")
-local available, reason = Emu.isAvailable()
-assert(available, reason)
+local ok, reason = Emu.isAvailable()
+assert(ok, reason)
 
 local uc = Emu.new("arm64", { heapSize = 4 * 1024 * 1024, stackSize = 1024 * 1024 })
-local ptr = uc:alloc(8)
-uc:write(ptr, "12345678")
-assert(uc:read(ptr, 8) == "12345678")
--- Map guest machine code before loading an ELF in a later stage.
-uc:map(Native.ptr("0x40000000"), 0x1000, 7)
+
+-- 1. Register import stubs BEFORE loading the ELF
+assert(uc:stubImport("check_license", 1))
+assert(uc:stubImport("log_value", function(emu, args)
+    -- args[1..8] correspond to guest x0..x7 (0 is integer 0, non-zero is Ptr)
+    print("guest called log_value with x0 =", args[1])
+    return 42
+end))
+
+-- 2. Load a self-contained AArch64 .so (use loadElf(bytes) outside Host Sandbox)
+local entry, err = uc:loadElfFile("/data/local/tmp/libtarget.so")
+assert(entry, err)
+print("ELF info:", uc:info()) -- includes declared DT_NEEDED entries
+
+-- 3. Allocate guest memory and call an exported function
+local buf = assert(uc:alloc(32))
+assert(uc:write(buf, "hello"))
+
+local ret, callErr = uc:call("encrypt_buf", { buf, 5 }, { timeoutMs = 3000, maxInsn = 500000 })
+assert(ret ~= nil, callErr)
+print("return x0 =", ret, "out =", uc:read(buf, 5))
+
 uc:close()
 ```
 
-`uc:run(start, stop, timeoutMs, maxInsn)` executes mapped ARM64 instructions
-through the instruction immediately before the optional non-zero `stop` address,
-or until it times out or reaches the instruction limit. Omit optional arguments
-or pass `nil` to use defaults. It returns `true` on success or `nil, error` on
-Unicorn execution errors.
-Register indices are zero-based (`x0` = 0 through `x30` = 30); 64-bit address values use
-Splyra `Ptr` values. `uc:map(address, size, permissions)` maps guest code/data;
-permissions use Unicorn bits 1 (read), 2 (write), and 4 (execute).
+### Running Raw ARM64 Shellcode
 
-`uc:stubImport(symbol, handler)` binds any number of imported names. Integer or
-`Ptr` handlers retain the `movz`/`movk`/`ret` fixed-return path; function handlers
-receive `(emu, args)`, where `args[1..8]` contain guest `x0..x7` as `Ptr` values.
-The callback's integer/`Ptr` result is written to `x0`, and execution returns
-through `LR`. Rebinding a name replaces its handler without changing its guest
-trampoline address when rebound before relocation. Once any ELF has relocated
-that import name, rebinding returns a clear error because existing GOT slots
-already point at the active trampoline. Invalid callback results and Lua errors
-stop emulation and return `nil, error`.
+```lua
+local Emu = require("Emu")
+local uc = Emu.new("arm64")
+local code = 0x70000000
+assert(uc:map(code, 0x1000, 7)) -- RWX
+-- mov w0, #42; ret
+assert(uc:write(code, "\x40\x05\x80\x52\xc0\x03\x5f\xd6"))
+local ret, err = uc:call(code)
+assert(ret ~= nil, err)
+print("x0 =", ret) -- 0x2a
+uc:close()
+```
 
-The loader supports `R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`,
-`R_AARCH64_GLOB_DAT`, and RELA `R_AARCH64_JUMP_SLOT`, resolved through the same
-named binding table. Unbound imports are reported by symbol name. Declared
-`DT_NEEDED` library names are available in `uc:info()` but are not recursively
-loaded; unresolved imports still fail relocation by symbol name. Non-RELA PLT
-relocations are unsupported. Both SysV `DT_HASH` and GNU `DT_GNU_HASH` symbol
-tables are supported for exported dynamic symbol enumeration.
+## Return Value Convention
 
-`uc:symbol(name)` returns a defined dynamic symbol as a guest `Ptr`.
-`uc:call(addressOrSymbol, args, opts)` invokes a guest function with up to eight
-integer/`Ptr` arguments in `x0..x7`, a 16-byte-aligned guest stack and an LR
-sentinel. `opts.timeoutMs` and `opts.maxInsn` bound execution. The result is
-`x0` as a `Ptr`, or `nil, error`. Variadic functions, floating-point arguments
-and arguments beyond `x7` are unsupported.
+Because Splyra's C ABI helper `push_ptr(L, 0)` pushes `nil`, `splyra-emu` converts zero guest values to **Lua integer `0`** in:
 
-`uc:loadElf(bytes)` loads an in-memory ELF64 little-endian AArch64 `ET_DYN`
-image, maps its `PT_LOAD` segments into guest memory, applies supported RELA
-entries, records defined dynamic symbols, and returns its guest entry address. On Host
-Sandbox, `uc:loadElfFile(path)` reads an app-accessible file and uses the same
-loader.
+- `uc:call(...)`
+- `uc:reg(idx)`
+- `stubImport` callback `args[1..8]`
+
+Non-zero 64-bit values are returned as Splyra `Ptr` objects, and runtime errors return `nil, errorMessage`. This keeps `local r, err = assert(uc:call(...))` safe even for functions legitimately returning `0`.
+
+## API Summary
+
+See [`lua-stubs/Emu.lua`](lua-stubs/Emu.lua) for full LuaLS type definitions:
+
+- `Emu.isAvailable()` → `boolean, string?`
+- `Emu.new("arm64", opts?)` → `EmuInstance`
+- `uc:alloc(size)` / `uc:map(addr, size, perms?)` / `uc:read(addr, len)` / `uc:write(addr, bytes)`
+- `uc:reg(0..30)` / `uc:setReg(0..30, value)`
+- `uc:stubImport(symbol, integer | Ptr | function)`
+- `uc:loadElf(bytes)` / `uc:loadElfFile(path)` *(Host Sandbox only)*
+- `uc:info()` / `uc:symbol(name)`
+- `uc:call(addrOrSymbol, args?, opts?)` / `uc:run(start, stop?, timeoutMs?, maxInsn?)`
+- `uc:close()`
+
+## Building from Source
+
+Initialize the pinned Unicorn Engine 2.1.4 submodule:
+
+```sh
+git submodule update --init --recursive
+```
+
+### Host Build & Tests
+
+Requires `cmake`, `ninja`, `clang`, `lld`, and `libluajit-5.1-dev`:
+
+```sh
+cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/host
+ctest --test-dir build/host --output-on-failure --no-tests=error
+```
+
+### Android `arm64-v8a` Build
+
+Requires the Android NDK:
+
+```sh
+ANDROID_NDK_HOME=/path/to/ndk cmake -S . -B build/android-arm64 -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-24 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/android-arm64 --target splyra_emu
+```
+
+You can also use the helper script `./scripts/build_unicorn.sh` (host) or `./scripts/build_unicorn.sh android`.
+
+## Current Limitations
+
+- `DT_NEEDED` libraries are reported via `uc:info()` but not recursively loaded; imported symbols must be stubbed explicitly.
+- Non-RELA PLT relocations are unsupported.
+- `uc:call` supports up to 8 integer/`Ptr` arguments (`x0..x7`); floating-point/NEON ABI, variadic calls, and stack arguments beyond `x7` are not yet implemented.
+- `.init_array` constructors are not executed automatically.
+- `armeabi-v7a` (ARM32) emulation is not yet supported.
+
+See [`TODO.md`](TODO.md) for the planned roadmap (including progressive **Emu Labs 01–06** teaching examples).
 
 ## License
 
-Unicorn Engine 2.1.4 is GPL-2.0; see `vendor/unicorn/COPYING`. See `NOTICE` for
-attribution.
+This project links **Unicorn Engine 2.1.4** and is distributed under the **GNU General Public License v2.0** (`GPL-2.0-only`). See [`LICENSE`](LICENSE) for the full text and [`NOTICE`](NOTICE) for attribution.
+
+The Splyra Plugin C ABI header in `include/splyra_plugin.h` is separately licensed under the **MIT License**.

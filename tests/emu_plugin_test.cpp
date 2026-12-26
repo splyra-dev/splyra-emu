@@ -167,10 +167,26 @@ int main() {
     if (!reset_callback) return 1;
     if (run(L, "local emu=assert(Emu.new('arm64')); local address=assert(emu:alloc(16)); "
                "assert(emu:stubImport('emu_add', function(self,args) "
-               "assert(self:write(address,'callback')); return 42 end)); "
-               "assert(emu:stubImport('emu_mul',0)); assert(emu:loadElf(fixture_bytes)); "
-               "local entry=assert(emu:symbol('fixture_callback_entry')); assert(emu:call(entry)); "
-               "assert(emu:read(address,8)=='callback');")) return 1;
+               "assert(self:write(address,'callback')); "
+               "local co_ok = coroutine.wrap(function() "
+               "assert(self:read(address,8)=='callback'); "
+               "assert(self:setReg(9, 0)); assert(self:reg(9)==0); "
+               "return true end)(); assert(co_ok); return 42 end)); "
+               "assert(emu:stubImport('emu_mul',0)); local main_entry=assert(emu:loadElf(fixture_bytes)); "
+               "local zero_ret, zero_err = emu:call(main_entry); "
+               "assert(zero_ret==0 and zero_err==nil, tostring(zero_ret)..':'..tostring(zero_err)); "
+               "local cb_entry=assert(emu:symbol('fixture_callback_entry')); "
+               "local cb_ret, cb_err = emu:call(cb_entry); "
+               "assert(tostring(cb_ret)=='0x2a' and cb_err==nil, tostring(cb_ret)..':'..tostring(cb_err)); "
+               "assert(emu:setReg(0, 0)); assert(emu:reg(0)==0); "
+               "assert(emu:read(address,8)=='callback'); assert(emu:close())")) return 1;
+    // Test TPIDR_EL0 stack canary initialization (mrs x0, tpidr_el0; ldr x0, [x0, #0x28]; ret)
+    if (run(L, "local emu=assert(Emu.new('arm64')); local code=0x70000000; "
+               "assert(emu:map(code, 0x1000, 7)); "
+               "assert(emu:write(code, '\\x40\\xd0\\x3b\\xd5\\x00\\x14\\x40\\xf9\\xc0\\x03\\x5f\\xd6')); "
+               "local canary, cerr = emu:call(code); "
+               "assert(canary, cerr); assert(tostring(canary)=='0x53504c5952414300', tostring(canary)); "
+               "assert(emu:close())")) return 1;
     reset_callback(reset_user);
     reset_callback(reset_user);
     const std::string after_reset = "local a=assert(Emu.new('arm64')); local b=assert(Emu.new('arm64')); "

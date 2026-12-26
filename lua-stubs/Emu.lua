@@ -24,8 +24,9 @@ function EmuInstance:close() end
 function EmuInstance:alloc(size) end
 
 ---@param symbol string ELF import symbol name.
----@param handler integer|Ptr|fun(emu: EmuInstance, args: Ptr[]): integer|Ptr
----Integer handlers return a fixed x0 value; functions receive x0..x7 as Ptr values.
+---@param handler integer|Ptr|fun(emu: EmuInstance, args: (Ptr|integer)[]): integer|Ptr
+---Integer/Ptr handlers return a fixed x0 value; function handlers receive x0..x7
+---(0 is passed as integer 0, non-zero values as Ptr).
 ---Register before loading an ELF image. Rebinding before relocation replaces its handler.
 ---After an ELF relocates the name, rebinding returns an error.
 ---@return boolean? success
@@ -43,31 +44,31 @@ function EmuInstance:info() end
 ---@param addressOrSymbol Ptr|string Guest address or exported function name.
 ---@param args? (Ptr|integer)[] Up to eight integer/Ptr arguments, placed in x0..x7.
 ---@param opts? {timeoutMs: integer, maxInsn: integer}
----@return Ptr? x0 Return value.
+---@return Ptr|integer? x0 Return value: integer 0 if x0 == 0, Ptr if non-zero, or nil + error on failure.
 ---@return string? error
 function EmuInstance:call(addressOrSymbol, args, opts) end
 
----@param address Ptr
+---@param address Ptr|integer|string
 ---@param size integer
 ---@param permissions? integer Unicorn memory permission bits (1=read, 2=write, 4=execute).
 ---@return boolean? success
 ---@return string? error
 function EmuInstance:map(address, size, permissions) end
 
----@param address Ptr
+---@param address Ptr|integer|string
 ---@param bytes string|ByteArray|ByteBuffer
 ---@return boolean? success
 ---@return string? error
 function EmuInstance:write(address, bytes) end
 
----@param address Ptr
+---@param address Ptr|integer|string
 ---@param length integer
 ---@return string? bytes
 ---@return string? error
 function EmuInstance:read(address, length) end
 
 ---@param register integer Zero-based x-register index, 0 through 30.
----@return Ptr? value
+---@return Ptr|integer? value Integer 0 if register == 0, Ptr if non-zero, or nil + error on failure.
 ---@return string? error
 function EmuInstance:reg(register) end
 
@@ -76,8 +77,8 @@ function EmuInstance:reg(register) end
 ---@return boolean
 function EmuInstance:setReg(register, value) end
 
----@param start Ptr
----@param stop? Ptr Stop address (execution ends after the preceding instruction).
+---@param start Ptr|integer|string
+---@param stop? Ptr|integer|string Stop address (execution ends after the preceding instruction).
 ---@param timeoutMs? integer Defaults to 5000.
 ---@param maxInsn? integer Defaults to 5000000.
 ---@return boolean? success
