@@ -5,3 +5,6 @@
 *.a
 *.o
 *.apk
+/examples/libs/
+__pycache__/
+*.pyc

@@ -1,0 +1,12 @@
+{
+  "name": "emu-labs",
+  "version": "1.0.0",
+  "mode": "sandbox",
+  "package": "",
+  "entry": "src/main.lua",
+  "luac": false,
+  "logEnabled": true,
+  "description": "Splyra Emu ARM64 Offline Emulation Labs (01-06)",
+  "author": "Splyra",
+  "scope": []
+}

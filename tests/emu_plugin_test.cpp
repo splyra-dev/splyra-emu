@@ -63,9 +63,20 @@ int push_ptr(lua_State *L, uintptr_t address) {
     return 1;
 }
 int try_ptr(lua_State *L, int index, uintptr_t *value) {
-    if (lua_isnumber(L, index)) { *value = static_cast<uintptr_t>(lua_tointeger(L, index)); return 1; }
-    if (lua_isstring(L, index)) { try { *value = static_cast<uintptr_t>(std::stoull(lua_tostring(L, index), nullptr, 0)); return 1; } catch (...) { return 0; } }
-    if (lua_isuserdata(L, index)) { auto *value_ptr = static_cast<uintptr_t *>(lua_touserdata(L, index)); if (!value_ptr) return 0; *value = *value_ptr; return 1; }
+    const int type = lua_type(L, index);
+    if (type == LUA_TUSERDATA) {
+        auto *value_ptr = static_cast<uintptr_t *>(lua_touserdata(L, index));
+        if (!value_ptr) return 0;
+        *value = *value_ptr;
+        return 1;
+    }
+    if (type == LUA_TSTRING) {
+        try { *value = static_cast<uintptr_t>(std::stoull(lua_tostring(L, index), nullptr, 0)); return 1; } catch (...) { return 0; }
+    }
+    if (type == LUA_TNUMBER) {
+        *value = static_cast<uintptr_t>(lua_tointeger(L, index));
+        return 1;
+    }
     return 0;
 }
 int read_bytes(lua_State *L, int index, const uint8_t **bytes, size_t *length, void **handle) {

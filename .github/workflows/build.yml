@@ -21,7 +21,7 @@ jobs:
       - name: Run host tests
         run: |
           ctest --test-dir build/host --output-on-failure --no-tests=error
-          test "$(ctest --test-dir build/host -N | awk '/Total Tests:/ {print $3}')" -ge 2
+          test "$(ctest --test-dir build/host -N | awk '/Total Tests:/ {print $3}')" -ge 3
       - name: Check plugin exports and LuaJIT symbols
         run: |
           test "$(nm -D --defined-only build/host/libsplyra_emu.so | awk '$3 ~ /^splyra_plugin_/ {n++} END {print n+0}')" -eq 3

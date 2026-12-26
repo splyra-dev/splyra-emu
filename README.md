@@ -98,6 +98,18 @@ See [`lua-stubs/Emu.lua`](lua-stubs/Emu.lua) for full LuaLS type definitions:
 - `uc:call(addrOrSymbol, args?, opts?)` / `uc:run(start, stop?, timeoutMs?, maxInsn?)`
 - `uc:close()`
 
+## Examples (Emu Labs 01–06)
+
+`examples/` is a ready-to-run **Splyra Host Sandbox project** (`splyra.json` + `src/` + `libs/arm64-v8a/`). Each lab introduces new APIs with concise comments and recovers a real `SPLYRA{...}` Flag via `Bundle.read` + `uc:loadElf` (with automatic `loadElfFile` fallback when run standalone):
+
+```sh
+./examples/build_labs.sh
+./splyra projects push ./examples
+./splyra projects run emu-labs
+```
+
+See [`examples/README.md`](examples/README.md) for the full lab table and host `ctest` instructions.
+
 ## Building from Source
 
 Initialize the pinned Unicorn Engine 2.1.4 submodule:

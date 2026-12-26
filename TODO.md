@@ -6,13 +6,13 @@ Planned enhancements after `v0.1.0`.
 
 Build a Frida-Labs–style series of self-contained C/ASM sources + one-command Android ARM64 build script + runnable Lua scripts for Host Sandbox teaching and regression testing:
 
-- [ ] **01 · Shellcode Calculator** — Raw ARM64 mapping & execution (`Emu.new`, `map`, `write`, `setReg`, `run`/`call`, `reg`, `close`).
-- [ ] **02 · Pure Algorithm `.so`** — Offline invocation of self-contained TEA/XTEA/RC4/Base64 (`loadElfFile`, `alloc`, `write`, `symbol`, `call`, `read`).
-- [ ] **03 · Fixed Import Stub Bypass** — Pin external `check_license()` / `get_timestamp()` imports (`stubImport` with integer & 64-bit `Ptr`).
-- [ ] **04 · Lua Callback Libc** — Handle `strlen` / `memcpy` / custom key fetch inside Lua callbacks with `emu:read`/`emu:write`.
-- [ ] **05 · Re-entrant Brute-Force Loop** — Reuse one `EmuInstance` to batch-call a decryption routine with `timeoutMs`/`maxInsn` bounds.
-- [ ] **06 · `DT_NEEDED` Troubleshooting & Flag CrackMe** — Inspect `uc:info()`, resolve missing imports step-by-step, recover flag, and clean up via `Splyra.reset()`.
-- [ ] **07 · Stack-Protected / Anti-Debug `.so`** — Demonstrate `TPIDR_EL0` stack canary and (once `hookIntr` lands) inline `svc #0` handling.
+- [x] **01 · Shellcode Calculator** — Raw ARM64 XOR-decode loop (`Emu.new`, `map`, `alloc`, `write`, `read`, `setReg`, `reg`, `run`, `call`, `close`) → `SPLYRA{LAB01_SHELLCODE}`.
+- [x] **02 · Pure Algorithm `.so`** — Offline XTEA decryption via `Bundle.read` + `loadElf` / `loadElfFile` + `symbol` → `SPLYRA{LAB02_XTEA_SO!!}`.
+- [x] **03 · Fixed Import Stub Bypass** — Pin `check_license()` / 64-bit `get_server_token()` via `stubImport` → `SPLYRA{LAB03_STUB_WIN}`.
+- [x] **04 · Lua Callback Libc** — Handle `my_strlen` / `my_memcpy` / `fetch_secret_key` in Lua callbacks → `SPLYRA{LAB04_LUA_CB!!}`.
+- [x] **05 · Re-entrant Brute-Force Loop** — Reuse one `EmuInstance` with cached `symbol` & `{ timeoutMs, maxInsn }` to recover PIN `739` → `SPLYRA{LAB05_PIN_739!}`.
+- [x] **06 · `DT_NEEDED` & Stack-Protected Flag CrackMe** — Inspect `uc:info()` for `liblab06_env.so`, run `-fstack-protector-strong` (`TPIDR_EL0+0x28` + `__stack_chk_fail` stub) → `SPLYRA{EMU_LAB_06_PASS}`.
+- [ ] **07 · Inline `svc #0` / Anti-Debug `.so`** — Demonstrate inline `svc #0` interception once `hookIntr` lands.
 
 ## Register & Diagnostics UX
 
