@@ -78,7 +78,7 @@ function EmuInstance:reg(register) end
 function EmuInstance:setReg(register, value) end
 
 ---@param start Ptr|integer|string
----@param stop? Ptr|integer|string Stop address (execution ends after the preceding instruction).
+---@param stop? Ptr|integer|string Stop address (pass nil or 0 for no stop address; execution ends before the instruction at stop).
 ---@param timeoutMs? integer Defaults to 5000.
 ---@param maxInsn? integer Defaults to 5000000.
 ---@return boolean? success

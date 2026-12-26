@@ -937,29 +937,28 @@ int l_run(lua_State *L) {
     const auto *host = host_for(L);
     if (instance->running) return fail(L, host, "Emu instance is already running");
     uint64_t start = 0;
-    if (!read_address(L, 2, &start)) return host->luaL_error(L, "expected a Splyra.Ptr start address");
+    if (!read_address(L, 2, &start)) return host->luaL_error(L, "expected a start address (Ptr, integer, or hex string)");
+    const int top = host->lua_gettop(L);
     uint64_t stop = 0;
-    const bool compact_arguments = host->lua_gettop(L) >= 3 && host->lua_type(L, 3) == SPLYRA_LUA_TNUMBER;
-    if (host->lua_gettop(L) >= 3 && host->lua_type(L, 3) != SPLYRA_LUA_TNUMBER && host->lua_type(L, 3) != SPLYRA_LUA_TNIL && !read_address(L, 3, &stop))
-        return host->luaL_error(L, "expected a Splyra.Ptr stop address");
-    const bool has_stop = stop != 0;
-    const int actual_timeout_index = compact_arguments ? 3 : (has_stop ? 4 : 3);
-    const int actual_count_index = compact_arguments ? 4 : (has_stop ? 5 : 4);
-    const auto timeout_ms = host->lua_gettop(L) >= actual_timeout_index && host->lua_type(L, actual_timeout_index) == SPLYRA_LUA_TNUMBER
-        ? std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, actual_timeout_index)) : 5000;
-    const auto max_instructions = host->lua_gettop(L) >= actual_count_index && host->lua_type(L, actual_count_index) == SPLYRA_LUA_TNUMBER
-        ? std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, actual_count_index)) : 5000000;
+    if (top >= 3 && host->lua_type(L, 3) != SPLYRA_LUA_TNIL && !read_address(L, 3, &stop))
+        return host->luaL_error(L, "expected a stop address (Ptr, integer, hex string, or nil)");
+    splyra_lua_Integer timeout_ms = 5000;
+    if (top >= 4 && host->lua_type(L, 4) != SPLYRA_LUA_TNIL) {
+        if (host->lua_type(L, 4) != SPLYRA_LUA_TNUMBER)
+            return host->luaL_error(L, "timeoutMs must be an integer");
+        timeout_ms = std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, 4));
+    }
+    splyra_lua_Integer max_instructions = 5000000;
+    if (top >= 5 && host->lua_type(L, 5) != SPLYRA_LUA_TNIL) {
+        if (host->lua_type(L, 5) != SPLYRA_LUA_TNUMBER)
+            return host->luaL_error(L, "maxInsn must be an integer");
+        max_instructions = std::max<splyra_lua_Integer>(1, host->lua_tointeger(L, 5));
+    }
     instance->callback_error.clear();
     instance->running = true;
     const int self_ref = retain_active_self(L, instance);
-    uc_err result = UC_ERR_OK;
-    if (has_stop) {
-        result = uc_emu_start(instance->engine, start, stop, static_cast<uint64_t>(timeout_ms) * 1000,
-                              static_cast<size_t>(max_instructions));
-    } else {
-        result = uc_emu_start(instance->engine, start, 0,
-                              static_cast<uint64_t>(timeout_ms) * 1000, static_cast<size_t>(max_instructions));
-    }
+    const uc_err result = uc_emu_start(instance->engine, start, stop, static_cast<uint64_t>(timeout_ms) * 1000,
+                                       static_cast<size_t>(max_instructions));
     instance->running = false;
     if (instance->close_requested) {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -973,7 +972,7 @@ int l_run(lua_State *L) {
         host->lua_pushnil(L);
         char error[96];
         std::snprintf(error, sizeof(error), "%s (start=0x%llx stop=0x%llx)", uc_strerror(result),
-                      static_cast<unsigned long long>(start), static_cast<unsigned long long>(has_stop ? stop : 0));
+                      static_cast<unsigned long long>(start), static_cast<unsigned long long>(stop));
         host->lua_pushstring(L, error);
         return 2;
     }

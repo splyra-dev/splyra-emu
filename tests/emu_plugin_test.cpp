@@ -187,6 +187,18 @@ int main() {
                "local canary, cerr = emu:call(code); "
                "assert(canary, cerr); assert(tostring(canary)=='0x53504c5952414300', tostring(canary)); "
                "assert(emu:close())")) return 1;
+    // Test uc:run positional arguments: numeric stop, nil stop, and 0 stop
+    // movz x0, #42; add x0, x0, #1; movz x0, #99; b .
+    if (run(L, "local emu=assert(Emu.new('arm64')); local code=0x70000000; "
+               "assert(emu:map(code, 0x1000, 7)); "
+               "assert(emu:write(code, '\\x40\\x05\\x80\\xd2\\x00\\x04\\x00\\x91\\x60\\x0c\\x80\\xd2\\x00\\x00\\x00\\x14')); "
+               "assert(emu:setReg(0, 0)); assert(emu:run(code, code + 8, 1000, 100)); "
+               "assert(tostring(emu:reg(0))=='0x2b', tostring(emu:reg(0))); "
+               "assert(emu:setReg(0, 0)); assert(emu:run(code, nil, 1000, 2)); "
+               "assert(tostring(emu:reg(0))=='0x2b', tostring(emu:reg(0))); "
+               "assert(emu:setReg(0, 0)); assert(emu:run(code, 0, 1000, 3)); "
+               "assert(tostring(emu:reg(0))=='0x63', tostring(emu:reg(0))); "
+               "assert(emu:close())")) return 1;
     reset_callback(reset_user);
     reset_callback(reset_user);
     const std::string after_reset = "local a=assert(Emu.new('arm64')); local b=assert(Emu.new('arm64')); "
