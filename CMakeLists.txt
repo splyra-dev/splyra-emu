@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(splyra_emu LANGUAGES C CXX)
-set(SPLYRA_EMU_VERSION "0.1.0" CACHE STRING "Splyra Emu plugin version")
+set(SPLYRA_EMU_VERSION "0.2.0" CACHE STRING "Splyra Emu plugin version")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,7 +58,8 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         target_link_libraries(emu_plugin_test PRIVATE "${LUAJIT_LIBRARY}" ${CMAKE_DL_LIBS})
         target_compile_definitions(emu_plugin_test PRIVATE
             SPLYRA_EMU_PLUGIN_PATH="$<TARGET_FILE:splyra_emu>"
-            SPLYRA_EMU_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so")
+            SPLYRA_EMU_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/emu_fixture.so"
+            SPLYRA_EMU_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         add_dependencies(emu_plugin_test emu_fixture)
         add_test(NAME emu_plugin_integration COMMAND emu_plugin_test)
         set_tests_properties(emu_plugin_integration PROPERTIES ENVIRONMENT "SPLYRA_EMU_PLUGIN_PATH=$<TARGET_FILE:splyra_emu>")

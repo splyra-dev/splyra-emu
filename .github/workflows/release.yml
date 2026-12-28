@@ -69,18 +69,16 @@ jobs:
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$LLVM_BIN/llvm-nm" -D --defined-only build/android-arm64/libsplyra_emu.so
           COUNT=$("$LLVM_BIN/llvm-nm" -D --defined-only build/android-arm64/libsplyra_emu.so | awk '$3 ~ /^splyra_plugin_/ {n++} END {print n+0}')
-          test "$COUNT" -eq 3
+          test "$COUNT" -eq 4
           ! "$LLVM_BIN/llvm-nm" -D build/android-arm64/libsplyra_emu.so | grep -E 'lua(L)?_'
 
       - name: Stage release artifacts & checksums
         run: |
-          mkdir -p dist/pkg/arm64-v8a
-          cp build/android-arm64/libsplyra_emu.so dist/libsplyra_emu.so
-          cp build/android-arm64/libsplyra_emu.so dist/pkg/arm64-v8a/libsplyra_emu.so
-          cp lua-stubs/Emu.lua LICENSE NOTICE README.md dist/pkg/
-          (cd dist/pkg && zip -r "../splyra-emu-${{ steps.ver.outputs.version }}-arm64-v8a.zip" arm64-v8a Emu.lua LICENSE NOTICE README.md)
-          rm -rf dist/pkg
-          (cd dist && sha256sum libsplyra_emu.so splyra-emu-*.zip > SHA256SUMS.txt)
+          python3 scripts/pack.py \
+            --so build/android-arm64/libsplyra_emu.so \
+            --version "${{ steps.ver.outputs.version }}" \
+            --abi arm64-v8a \
+            --out-dir dist
           ls -lh dist/
 
       - name: Generate release notes

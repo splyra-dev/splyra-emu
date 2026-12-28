@@ -24,7 +24,7 @@ jobs:
           test "$(ctest --test-dir build/host -N | awk '/Total Tests:/ {print $3}')" -ge 3
       - name: Check plugin exports and LuaJIT symbols
         run: |
-          test "$(nm -D --defined-only build/host/libsplyra_emu.so | awk '$3 ~ /^splyra_plugin_/ {n++} END {print n+0}')" -eq 3
+          test "$(nm -D --defined-only build/host/libsplyra_emu.so | awk '$3 ~ /^splyra_plugin_/ {n++} END {print n+0}')" -eq 4
           ! nm -D build/host/libsplyra_emu.so | grep -E 'lua(L)?_'
 
   android-arm64:
@@ -56,5 +56,7 @@ jobs:
         run: |
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build/android-arm64/libsplyra_emu.so
           COUNT=$("$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build/android-arm64/libsplyra_emu.so | awk '$3 ~ /^splyra_plugin_/ {n++} END {print n+0}')
-          test "$COUNT" -eq 3
+          test "$COUNT" -eq 4
           ! "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build/android-arm64/libsplyra_emu.so | grep -E 'lua(L)?_'
+      - name: Pack Protocol v1 ZIP smoke test
+        run: python3 scripts/pack.py --so build/android-arm64/libsplyra_emu.so --abi arm64-v8a --out-dir dist

@@ -1,5 +1,11 @@
 ---@meta
 
+---@class EmuConfig
+---@field defaultHeapMb integer
+---@field defaultStackMb integer
+---@field defaultTimeoutMs integer
+---@field defaultMaxInsn integer
+
 ---@class Emu
 local Emu = {}
 
@@ -7,10 +13,23 @@ local Emu = {}
 ---@return string? reason
 function Emu.isAvailable() end
 
+---@return string
+function Emu.version() end
+
+---@return EmuConfig
+function Emu.config() end
+
 ---@param arch 'arm64'
----@param opts? {heapSize: integer, stackSize: integer}
+---@param opts? {heapSize?: integer, stackSize?: integer}
 ---@return EmuInstance
 function Emu.new(arch, opts) end
+
+---Register common lightweight AArch64 libc / Android log import stubs before loadElf().
+---@param uc EmuInstance
+---@param extraOpts? {logFn?: fun(msg: string)}
+---@return boolean? success
+---@return string? error
+function Emu.stubLibc(uc, extraOpts) end
 
 ---@class EmuInstance
 local EmuInstance = {}
@@ -43,7 +62,7 @@ function EmuInstance:info() end
 
 ---@param addressOrSymbol Ptr|string Guest address or exported function name.
 ---@param args? (Ptr|integer)[] Up to eight integer/Ptr arguments, placed in x0..x7.
----@param opts? {timeoutMs: integer, maxInsn: integer}
+---@param opts? {timeoutMs?: integer, maxInsn?: integer}
 ---@return Ptr|integer? x0 Return value: integer 0 if x0 == 0, Ptr if non-zero, or nil + error on failure.
 ---@return string? error
 function EmuInstance:call(addressOrSymbol, args, opts) end

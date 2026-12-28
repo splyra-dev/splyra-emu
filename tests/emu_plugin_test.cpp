@@ -99,6 +99,14 @@ int main() {
     if (!plugin_handle) { std::cerr << dlerror() << '\n'; return 1; }
     auto init = reinterpret_cast<Init>(dlsym(plugin_handle, "splyra_plugin_init"));
     auto deinit = reinterpret_cast<Deinit>(dlsym(plugin_handle, "splyra_plugin_deinit"));
+    auto manifest_json_fn = reinterpret_cast<const char *(*)()>(dlsym(plugin_handle, "splyra_plugin_manifest_json"));
+    if (!manifest_json_fn) { std::cerr << "missing splyra_plugin_manifest_json\n"; return 1; }
+    const std::string manifest_json = manifest_json_fn();
+    if (manifest_json.find("\"schema\":1") == std::string::npos ||
+        manifest_json.find("\"id\":\"dev.splyra.emu\"") == std::string::npos) {
+        std::cerr << "invalid manifest json: " << manifest_json << '\n';
+        return 1;
+    }
     SplyraHostApi host{};
     host.abi_version = 1; host.struct_size = sizeof(host); host.runtime_mode = SPLYRA_RUNTIME_SANDBOX;
     host.lua_gettop = lua_gettop; host.lua_settop = lua_settop; host.lua_pushvalue = lua_pushvalue;
@@ -217,6 +225,17 @@ int main() {
     if (run(L, after_reset)) return 1;
     reset_callback(reset_user);
     if (run(L, "collectgarbage(); collectgarbage(); local emu=assert(Emu.new('arm64')); assert(emu:close())")) return 1;
+#ifdef SPLYRA_EMU_SOURCE_DIR
+    if (run(L, "local wrap = assert(loadfile('" SPLYRA_EMU_SOURCE_DIR "/lua/init.lua')); "
+               "local wrapped = assert(wrap(Emu, { pluginId = 'dev.splyra.emu' })); "
+               "assert(type(wrapped.version()) == 'string'); "
+               "local cfg = wrapped.config(); "
+               "assert(cfg.defaultHeapMb == 4 and cfg.defaultStackMb == 1); "
+               "local emu = assert(wrapped.new('arm64')); "
+               "local ok, err = wrapped.stubLibc(emu); "
+               "assert(ok == true, err); "
+               "assert(emu:close())")) return 1;
+#endif
     deinit(); lua_close(L); dlclose(plugin_handle);
     std::cout << "ELF JUMP_SLOT, callback, export and reset integration passed\n";
     return 0;

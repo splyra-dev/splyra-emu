@@ -48,7 +48,7 @@ find_ndk_llvm_bin() {
 
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 
-if [[ "${1:-}" == "android" ]]; then
+if [[ "${1:-}" == "android" || "${1:-}" == "pack" ]]; then
     if ! NDK_DIR="$(detect_ndk)"; then
         echo "error: Android NDK not found. Set ANDROID_NDK_HOME (or install NDK under ANDROID_HOME/ndk)." >&2
         exit 1
@@ -73,6 +73,9 @@ if [[ "${1:-}" == "android" ]]; then
         fi
     fi
     ls -lh "$OUT_SO"
+    if [[ "${1:-}" == "pack" ]]; then
+        python3 "$ROOT/scripts/pack.py" --so "$OUT_SO" --abi "$ABI" --out-dir "$ROOT/dist"
+    fi
 else
     echo "Build type: $BUILD_TYPE"
     cmake -S "$ROOT" -B "$ROOT/build/host" -G Ninja -DCMAKE_BUILD_TYPE="$BUILD_TYPE"

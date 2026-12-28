@@ -6,7 +6,9 @@ Load standalone AArch64 `.so` binaries directly inside Splyra's Host Sandbox (no
 
 ## Features
 
-- Unicorn 2.1.4 AArch64 engine behind Splyra Native Plugin C ABI v1 (zero LuaJIT linking; only 3 exported entrypoints).
+- Unicorn 2.1.4 AArch64 engine packaged as a **Splyra Plugin Protocol v1** hybrid ZIP (`plugin.json`, `libs/arm64-v8a/libsplyra_emu.so`, `lua/init.lua`, `stubs/Emu.lua`, `ui/page.lua`).
+- Zero LuaJIT linking; exports exactly 4 `splyra_plugin_*` symbols (`init`, `meta`, `manifest_json`, `deinit`).
+- Built-in `Emu.stubLibc(uc)` helper for common AArch64 libc/log imports (`strlen`, `strcmp`, `strncmp`, `memcpy`, `memmove`, `memset`, `memcmp`, `malloc`, `calloc`, `free`, `puts`, `__android_log_print`), `configSchema` defaults (`Emu.config()`), and an interactive Plugin Detail self-test page (`ui/page.lua`).
 - Pre-mapped guest heap, stack, stub trampoline arena, LR return sentinel, and dummy TLS page (`TPIDR_EL0` with stack canary at `+0x28` for `-fstack-protector` binaries).
 - ELF64 little-endian AArch64 `ET_DYN` loader supporting `PT_LOAD`, `R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`, `R_AARCH64_GLOB_DAT`, and RELA `R_AARCH64_JUMP_SLOT`.
 - Exported dynamic symbol resolution for both SysV `DT_HASH` and GNU `DT_GNU_HASH`.
@@ -24,7 +26,14 @@ Load standalone AArch64 `.so` binaries directly inside Splyra's Host Sandbox (no
 
 ### Via Splyra App
 
-Download `libsplyra_emu.so` (or `splyra-emu-<version>-arm64-v8a.zip`) from [GitHub Releases](https://github.com/splyra-dev/splyra-emu/releases), then import it from **Splyra → Plugins**.
+Download `splyra-emu-<version>-arm64-v8a.zip` (recommended, full Plugin Protocol v1 package with stubs & UI page) or bare `libsplyra_emu.so` from [GitHub Releases](https://github.com/splyra-dev/splyra-emu/releases), then import it from **Splyra → Plugins**.
+
+### Local Build & Pack
+
+```sh
+./scripts/build_unicorn.sh pack
+# Outputs: dist/splyra-emu-0.2.0-arm64-v8a.zip, dist/libsplyra_emu.so, dist/SHA256SUMS.txt
+```
 
 ## Quick Start
 
@@ -86,10 +95,13 @@ Non-zero 64-bit values are returned as Splyra `Ptr` objects, and runtime errors 
 
 ## API Summary
 
-See [`lua-stubs/Emu.lua`](lua-stubs/Emu.lua) for full LuaLS type definitions:
+See [`stubs/Emu.lua`](stubs/Emu.lua) (mirrored in `lua-stubs/Emu.lua`) for full LuaLS type definitions:
 
 - `Emu.isAvailable()` → `boolean, string?`
-- `Emu.new("arm64", opts?)` → `EmuInstance`
+- `Emu.version()` → `string`
+- `Emu.config()` → `EmuConfig`
+- `Emu.new("arm64", opts?)` → `EmuInstance` (applies `configSchema` defaults when `heapSize`/`stackSize` omitted)
+- `Emu.stubLibc(uc, extraOpts?)` → `boolean?, string?`
 - `uc:alloc(size)` / `uc:map(addr, size, perms?)` / `uc:read(addr, len)` / `uc:write(addr, bytes)`
 - `uc:reg(0..30)` / `uc:setReg(0..30, value)`
 - `uc:stubImport(symbol, integer | Ptr | function)`

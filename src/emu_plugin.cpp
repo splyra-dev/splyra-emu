@@ -30,7 +30,7 @@ constexpr uint64_t kPageSize = 0x1000;
 constexpr uint64_t kTlsCanaryOffset = 0x28;
 constexpr uint64_t kTlsStackCanary = 0x53504c5952414300ULL;
 uint64_t g_next_address_space = 0x10000000;
-const SplyraPluginMeta kMeta{1, "splyra-emu", "Emu", SPLYRA_EMU_VERSION, "ARM64 Unicorn execution plugin"};
+const SplyraPluginMeta kMeta{1, "dev.splyra.emu", "Emu", SPLYRA_EMU_VERSION, "ARM64 Unicorn execution plugin"};
 std::mutex g_mutex;
 struct HostState {
     const SplyraHostApi *api;
@@ -1127,4 +1127,24 @@ extern "C" int splyra_plugin_init(lua_State *L, const SplyraHostApi *host, const
 }
 
 extern "C" const SplyraPluginMeta *splyra_plugin_meta(void) { return &kMeta; }
+extern "C" __attribute__((visibility("default"))) const char *splyra_plugin_manifest_json(void) {
+    static const char kManifestJson[] =
+        "{"
+        "\"schema\":1,"
+        "\"id\":\"dev.splyra.emu\","
+        "\"name\":\"Splyra Emu\","
+        "\"version\":\"" SPLYRA_EMU_VERSION "\","
+        "\"summary\":\"Unicorn 2.1.4 AArch64 offline ELF & shellcode emulator\","
+        "\"license\":\"GPL-2.0-only\","
+        "\"repository\":\"splyra-dev/splyra-emu\","
+        "\"abiVersion\":1,"
+        "\"abis\":[\"arm64-v8a\"],"
+        "\"runtime\":{\"modes\":[\"sandbox\"],\"minAndroidApi\":24},"
+        "\"permissions\":[\"native.dlopen\",\"fs.read\"],"
+        "\"capabilities\":[\"lua.module\"],"
+        "\"exports\":{\"modules\":[{\"name\":\"Emu\",\"kind\":\"native\",\"library\":\"libsplyra_emu.so\",\"preload\":true}]},"
+        "\"update\":{\"provider\":\"github_release\",\"repo\":\"splyra-dev/splyra-emu\",\"assetPattern\":\"splyra-emu-*-arm64-v8a.zip\"}"
+        "}";
+    return kManifestJson;
+}
 extern "C" void splyra_plugin_deinit(void) { reset_instances_for_all(nullptr); }

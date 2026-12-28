@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "id": "dev.splyra.emu",
+  "name": "Splyra Emu",
+  "version": "0.2.0",
+  "summary": "Unicorn 2.1.4 AArch64 offline ELF & shellcode emulator",
+  "description": "Offline AArch64 emulator plugin for Splyra Host Sandbox powered by Unicorn 2.1.4. Load standalone .so binaries, stub external imports with fixed values or Lua callbacks (plus built-in Emu.stubLibc presets), inspect memory/registers, and run bounded native calls without launching a target app.",
+  "author": {
+    "name": "Splyra Team",
+    "url": "https://github.com/splyra-dev"
+  },
+  "license": "GPL-2.0-only",
+  "repository": "splyra-dev/splyra-emu",
+  "tags": ["emulator", "unicorn", "arm64", "offline"],
+  "minSplyraVersion": "0.6.2",
+  "abiVersion": 1,
+  "abis": ["arm64-v8a"],
+  "runtime": {
+    "modes": ["sandbox"],
+    "minAndroidApi": 24,
+    "requiresRoot": false,
+    "requiresKpm": false
+  },
+  "permissions": ["native.dlopen", "fs.read"],
+  "capabilities": ["lua.module", "editor.completions", "ui.page"],
+  "exports": {
+    "modules": [
+      {
+        "name": "Emu",
+        "kind": "hybrid",
+        "library": "libsplyra_emu.so",
+        "luaWrapper": "lua/init.lua",
+        "preload": true
+      }
+    ],
+    "stubs": ["stubs/Emu.lua"],
+    "uiPage": "ui/page.lua"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "defaultHeapMb": {
+        "type": "integer",
+        "title": "Default Heap Size (MiB)",
+        "description": "Default heap mapped by Emu.new('arm64') when opts.heapSize is omitted",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 64
+      },
+      "defaultStackMb": {
+        "type": "integer",
+        "title": "Default Stack Size (MiB)",
+        "description": "Default stack mapped by Emu.new('arm64') when opts.stackSize is omitted",
+        "default": 1,
+        "minimum": 1,
+        "maximum": 16
+      },
+      "defaultTimeoutMs": {
+        "type": "integer",
+        "title": "Default Run Timeout (ms)",
+        "default": 5000,
+        "minimum": 100,
+        "maximum": 60000
+      },
+      "defaultMaxInsn": {
+        "type": "integer",
+        "title": "Default Max Instructions",
+        "default": 5000000,
+        "minimum": 1000,
+        "maximum": 100000000
+      }
+    }
+  },
+  "update": {
+    "provider": "github_release",
+    "repo": "splyra-dev/splyra-emu",
+    "assetPattern": "splyra-emu-*-arm64-v8a.zip"
+  }
+}

@@ -2,6 +2,7 @@ SPLYRA_EMU_1 {
     global:
         splyra_plugin_init;
         splyra_plugin_meta;
+        splyra_plugin_manifest_json;
         splyra_plugin_deinit;
     local: *;
 };
